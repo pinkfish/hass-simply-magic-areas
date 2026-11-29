@@ -4300,6 +4300,218 @@ async def test_auto_night_sleep_always_leaves_sleep_in_morning_and_on_reload(
     await pool_ps.async_will_remove_from_hass()
 
 
+async def test_bedroom_sleep_remains_active_until_house_wakes_up_or_11am_cutoff(
+    hass: HomeAssistant,
+) -> None:
+    """Test that bedrooms remain in sleep mode past 7am/sunrise until the main house wakes up or the configurable bedroom cutoff hour (default 11am) is reached."""
+    from unittest.mock import MagicMock
+
+    from ..base.area_lighting_profile_sensor import AreaLightingProfileSensor
+    from ..base.magic import MagicArea, MagicMetaArea
+    from ..const import (
+        AREA_TYPE_BEDROOM,
+        AREA_TYPE_INTERIOR,
+        AREA_TYPE_META,
+        CONF_BEDROOM_SLEEP_END_HOUR,
+        CONF_CHILD_AREAS,
+        CONF_ID,
+        CONF_NAME,
+        CONF_TYPE,
+        DATA_AREA_OBJECT,
+        DEFAULT_BEDROOM_SLEEP_END_HOUR,
+        META_AREA_BEDROOMS,
+        META_AREA_INTERIOR,
+        MODULE_DATA,
+    )
+    from ..switch import AreaSleepModeSwitch
+
+    assert DEFAULT_BEDROOM_SLEEP_END_HOUR == 11
+
+    interior = MagicMetaArea.__new__(MagicMetaArea)
+    interior.hass = hass
+    interior.name = META_AREA_INTERIOR
+    interior.slug = "interior"
+    interior.id = "interior"
+    interior.state = AreaState.AREA_STATE_CLEAR
+    interior.lighting_profile = LightingProfile.SLEEP
+    interior.sleep_mode_enabled = False
+    interior.system_control_enabled = True
+    interior.config = {
+        CONF_NAME: META_AREA_INTERIOR,
+        CONF_ID: "interior",
+        CONF_TYPE: AREA_TYPE_META,
+        CONF_CHILD_AREAS: ["kitchen"],
+    }
+    interior.entities = {}
+    interior._state_config = {}
+    interior.initialized = True
+
+    kitchen = MagicArea.__new__(MagicArea)
+    kitchen.hass = hass
+    kitchen.name = "Kitchen"
+    kitchen.slug = "kitchen"
+    kitchen.id = "kitchen"
+    kitchen.state = AreaState.AREA_STATE_CLEAR
+    kitchen.lighting_profile = LightingProfile.SLEEP
+    kitchen.sleep_mode_enabled = False
+    kitchen.system_control_enabled = True
+    kitchen.config = {
+        CONF_NAME: "Kitchen",
+        CONF_ID: "kitchen",
+        CONF_TYPE: AREA_TYPE_INTERIOR,
+    }
+    kitchen.entities = {}
+    kitchen._state_config = {}
+    kitchen.initialized = True
+
+    bedrooms_meta = MagicMetaArea.__new__(MagicMetaArea)
+    bedrooms_meta.hass = hass
+    bedrooms_meta.name = META_AREA_BEDROOMS
+    bedrooms_meta.slug = "bedrooms"
+    bedrooms_meta.id = "bedrooms"
+    bedrooms_meta.state = AreaState.AREA_STATE_CLEAR
+    bedrooms_meta.lighting_profile = LightingProfile.SLEEP
+    bedrooms_meta.sleep_mode_enabled = True
+    bedrooms_meta.system_control_enabled = True
+    bedrooms_meta.config = {
+        CONF_NAME: META_AREA_BEDROOMS,
+        CONF_ID: "bedrooms",
+        CONF_TYPE: AREA_TYPE_META,
+        CONF_CHILD_AREAS: ["main_bedroom", "main_bedroom_toilet"],
+    }
+    bedrooms_meta.entities = {}
+    bedrooms_meta._state_config = {}
+    bedrooms_meta.initialized = True
+
+    main_bedroom = MagicArea.__new__(MagicArea)
+    main_bedroom.hass = hass
+    main_bedroom.name = "Main Bedroom"
+    main_bedroom.slug = "main_bedroom"
+    main_bedroom.id = "main_bedroom"
+    main_bedroom.state = AreaState.AREA_STATE_CLEAR
+    main_bedroom.lighting_profile = LightingProfile.SLEEP
+    main_bedroom.sleep_mode_enabled = False
+    main_bedroom.system_control_enabled = True
+    main_bedroom.config = {
+        CONF_NAME: "Main Bedroom",
+        CONF_ID: "main_bedroom",
+        CONF_TYPE: AREA_TYPE_BEDROOM,
+    }
+    main_bedroom.entities = {}
+    main_bedroom._state_config = {}
+    main_bedroom.initialized = True
+
+    hass.data[MODULE_DATA] = {
+        "entry_interior": {DATA_AREA_OBJECT: interior},
+        "entry_kitchen": {DATA_AREA_OBJECT: kitchen},
+        "entry_bedrooms": {DATA_AREA_OBJECT: bedrooms_meta},
+        "entry_main_bedroom": {DATA_AREA_OBJECT: main_bedroom},
+    }
+
+    bedrooms_sw = AreaSleepModeSwitch(bedrooms_meta)
+    bedrooms_sw.hass = hass
+    bedrooms_sw.entity_id = "switch.simply_magic_areas_sleep_mode_bedrooms"
+    bedrooms_sw.schedule_update_ha_state = MagicMock(
+        side_effect=lambda s=bedrooms_sw: hass.states.async_set(
+            s.entity_id, STATE_ON if s.is_on else STATE_OFF
+        )
+    )
+    bedrooms_meta._sleep_mode_switch = bedrooms_sw
+    hass.states.async_set(bedrooms_sw.entity_id, STATE_ON)
+
+    interior_ps = AreaLightingProfileSensor(interior)
+    interior_ps.hass = hass
+    interior_ps.entity_id = "sensor.simply_magic_areas_lighting_profile_interior"
+    interior_ps.schedule_update_ha_state = MagicMock()
+
+    bedrooms_ps = AreaLightingProfileSensor(bedrooms_meta)
+    bedrooms_ps.hass = hass
+    bedrooms_ps.entity_id = "sensor.simply_magic_areas_lighting_profile_bedrooms"
+    bedrooms_ps.schedule_update_ha_state = MagicMock()
+
+    bed_ps = AreaLightingProfileSensor(main_bedroom)
+    bed_ps.hass = hass
+    bed_ps.entity_id = "sensor.simply_magic_areas_lighting_profile_main_bedroom"
+    bed_ps.schedule_update_ha_state = MagicMock()
+
+    # 1. Nighttime (11:00 PM): bedrooms are in SLEEP mode
+    hass.states.async_set(
+        "sun.sun", "below_horizon", {"elevation": -25.0, "local_hour": 23}
+    )
+    hass.states.async_set(
+        "sensor.simply_magic_areas_state_interior", AreaState.AREA_STATE_CLEAR
+    )
+    bedrooms_ps.set_manual_sleep_mode(True)
+    assert bedrooms_ps._calculate_lighting_profile() == LightingProfile.SLEEP
+    assert bed_ps._calculate_lighting_profile() == LightingProfile.SLEEP
+
+    # 2. 7:30 AM & Sun is ABOVE horizon, but the main house is STILL unoccupied (nobody has woken up in the house yet):
+    #    - Main house (Interior) exits sleep at 7:00 AM / sunrise -> STANDARD
+    #    - Bedrooms MUST STAY in SLEEP mode!
+    hass.states.async_set(
+        "sun.sun", "above_horizon", {"elevation": 12.0, "local_hour": 8}
+    )
+    interior_ps.refresh_profile()
+    assert interior.lighting_profile == LightingProfile.STANDARD
+    assert bedrooms_ps._is_after_10pm_nighttime() is True
+    assert bedrooms_ps._calculate_lighting_profile() == LightingProfile.SLEEP
+    assert bed_ps._calculate_lighting_profile() == LightingProfile.SLEEP
+
+    # 3. At 8:30 AM, someone enters the Kitchen -> main house wakes up (occupied & not in sleep):
+    #    Bedrooms now exit SLEEP mode -> STANDARD!
+    kitchen.state = AreaState.AREA_STATE_OCCUPIED
+    kitchen.lighting_profile = LightingProfile.STANDARD
+    interior.state = AreaState.AREA_STATE_OCCUPIED
+    hass.states.async_set(
+        "sensor.simply_magic_areas_state_interior", AreaState.AREA_STATE_OCCUPIED
+    )
+    assert bedrooms_ps._is_main_house_awake_and_occupied() is True
+    assert bedrooms_ps._is_after_10pm_nighttime() is False
+    bedrooms_ps.refresh_profile()
+    bed_ps.refresh_profile()
+    assert bedrooms_meta.lighting_profile == LightingProfile.STANDARD
+    assert main_bedroom.lighting_profile == LightingProfile.STANDARD
+    assert hass.states.get(bedrooms_sw.entity_id).state == STATE_OFF
+
+    # 4. Also verify configurable bedroom cutoff time (default 11:00 AM, or custom e.g. 10:00 AM)
+    #    even if the main house remains completely unoccupied all morning:
+    kitchen.state = AreaState.AREA_STATE_CLEAR
+    interior.state = AreaState.AREA_STATE_CLEAR
+    hass.states.async_set(
+        "sensor.simply_magic_areas_state_interior", AreaState.AREA_STATE_CLEAR
+    )
+    hass.states.async_set(
+        "sun.sun", "below_horizon", {"elevation": -20.0, "local_hour": 23}
+    )
+    bedrooms_ps.set_manual_sleep_mode(True)
+    assert bedrooms_ps._calculate_lighting_profile() == LightingProfile.SLEEP
+
+    # At 10:00 AM with default 11:00 AM cutoff and empty house -> still SLEEP
+    hass.states.async_set(
+        "sun.sun", "above_horizon", {"elevation": 35.0, "local_hour": 10}
+    )
+    assert bedrooms_ps._calculate_lighting_profile() == LightingProfile.SLEEP
+
+    # At 11:00 AM (default cutoff) -> exits SLEEP even with empty house
+    hass.states.async_set(
+        "sun.sun", "above_horizon", {"elevation": 45.0, "local_hour": 11}
+    )
+    assert bedrooms_ps._calculate_lighting_profile() == LightingProfile.STANDARD
+
+    # With custom bedroom_sleep_end_hour = 10 -> exits at 10:00 AM
+    bedrooms_meta.config[CONF_BEDROOM_SLEEP_END_HOUR] = 10
+    hass.states.async_set(
+        "sun.sun", "below_horizon", {"elevation": -20.0, "local_hour": 23}
+    )
+    bedrooms_ps.set_manual_sleep_mode(True)
+    assert bedrooms_ps._calculate_lighting_profile() == LightingProfile.SLEEP
+    hass.states.async_set(
+        "sun.sun", "above_horizon", {"elevation": 35.0, "local_hour": 10}
+    )
+    assert bedrooms_ps._calculate_lighting_profile() == LightingProfile.STANDARD
+
+
+
 
 
 

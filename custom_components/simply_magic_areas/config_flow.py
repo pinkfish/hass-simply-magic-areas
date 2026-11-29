@@ -26,6 +26,7 @@ from .const import (
     AREA_TYPE_META,
     AVAILABLE_ON_STATES,
     CONF_AGGREGATES_MIN_ENTITIES,
+    CONF_BEDROOM_SLEEP_END_HOUR,
     CONF_CHILD_AREAS,
     CONF_CLEAR_TIMEOUT,
     CONF_CLIMATE_GROUPS_TURN_ON_STATE,
@@ -83,6 +84,7 @@ from .const import (
     CONFIG_FLOW_ENTITY_FILTER_EXT,
     CONFIGURABLE_FEATURES,
     DATA_AREA_OBJECT,
+    DEFAULT_BEDROOM_SLEEP_END_HOUR,
     DEFAULT_EXTERIOR_ARRIVAL_TRIGGER,
     DEFAULT_EXTERIOR_AUTO_LIGHTS,
     DEFAULT_EXTERIOR_LIGHTING_TIMEOUT,
@@ -481,6 +483,9 @@ class OptionsFlowHandler(config_entries.OptionsFlow, ConfigBase):
             CONF_DARK_LUX_FLOOR: self._build_selector_number(),
             CONF_LEARN_DAYLIGHT_LUX: selector({"boolean": {}}),
             CONF_DAYLIGHT_LUX_LEVEL: self._build_selector_number(),
+            CONF_BEDROOM_SLEEP_END_HOUR: self._build_selector_number(
+                min=0, max=23, unit_of_measurement="hour"
+            ),
         }
 
         for item in ALL_LIGHT_ENTITIES:
@@ -633,6 +638,9 @@ class OptionsFlowHandler(config_entries.OptionsFlow, ConfigBase):
             CONF_DARK_LUX_FLOOR: self._build_selector_number(),
             CONF_LEARN_DAYLIGHT_LUX: selector({"boolean": {}}),
             CONF_DAYLIGHT_LUX_LEVEL: self._build_selector_number(),
+            CONF_BEDROOM_SLEEP_END_HOUR: self._build_selector_number(
+                min=0, max=23, unit_of_measurement="hour"
+            ),
             CONF_EXTERIOR_LIGHTING_TIMEOUT: self._build_selector_number(
                 unit_of_measurement="seconds"
             ),
@@ -651,6 +659,13 @@ class OptionsFlowHandler(config_entries.OptionsFlow, ConfigBase):
             ),
             CONF_MQTT_ROOM_PRESENCE: selector({"boolean": {}}),
         }
+        if (
+            (hasattr(self.area, "is_bedroom_or_ensuite") and self.area.is_bedroom_or_ensuite())
+            or self.area_options.get(CONF_TYPE) == AREA_TYPE_BEDROOM
+        ):
+            options.append(
+                (CONF_BEDROOM_SLEEP_END_HOUR, DEFAULT_BEDROOM_SLEEP_END_HOUR, int)
+            )
         if (
             self.area.is_exterior()
             or self.area_options.get(CONF_TYPE) == "exterior"

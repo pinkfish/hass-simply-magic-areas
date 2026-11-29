@@ -31,6 +31,7 @@ from ..const import (
     CONF_AUTO_NIGHT_SLEEP,
     CONF_AUTO_SLEEP_AFTER_HOUR,
     CONF_AUTO_SLEEP_END_HOUR,
+    CONF_BEDROOM_SLEEP_END_HOUR,
     CONF_BRIGHT_LUX_HYSTERESIS,
     CONF_BRIGHT_LUX_THRESHOLD,
     CONF_CHILD_AREAS,
@@ -45,6 +46,7 @@ from ..const import (
     DEFAULT_AUTO_NIGHT_SLEEP,
     DEFAULT_AUTO_SLEEP_AFTER_HOUR,
     DEFAULT_AUTO_SLEEP_END_HOUR,
+    DEFAULT_BEDROOM_SLEEP_END_HOUR,
     DEFAULT_BRIGHT_LUX_HYSTERESIS,
     DEFAULT_BRIGHT_LUX_THRESHOLD,
     DEFAULT_DARK_LUX_FLOOR,
@@ -986,6 +988,63 @@ class AreaLightingProfileSensor(MagicEntity, SensorEntity):
         self._bedroom_light_was_on = self._is_any_bedroom_light_on()
         self.refresh_profile()
 
+    def _is_main_house_awake_and_occupied(self) -> bool:
+        """Return True if the main house has woken up (not in sleep mode and currently occupied)."""
+        occupied_states = {
+            AreaState.AREA_STATE_OCCUPIED,
+            "occupied",
+        }
+        has_awake_main_house = False
+
+        for meta_slug in (META_AREA_INTERIOR.lower(), META_AREA_GLOBAL.lower()):
+            meta_state_id = self.area.simply_magic_entity_id(
+                SENSOR_DOMAIN, EntityNames.STATE, area_name=meta_slug
+            )
+            meta_profile_id = self.area.simply_magic_entity_id(
+                SENSOR_DOMAIN, EntityNames.LIGHTING_PROFILE, area_name=meta_slug
+            )
+            meta_sw_id = self.area.simply_magic_entity_id(
+                SWITCH_DOMAIN, EntityNames.SLEEP_MODE, area_name=meta_slug
+            )
+            meta_state_obj = self.hass.states.get(meta_state_id)
+            meta_profile_obj = self.hass.states.get(meta_profile_id)
+            meta_sw_obj = self.hass.states.get(meta_sw_id)
+            if meta_profile_obj is not None and meta_profile_obj.state == LightingProfile.SLEEP:
+                return False
+            if meta_sw_obj is not None and meta_sw_obj.state == STATE_ON:
+                return False
+            if meta_state_obj is not None and meta_state_obj.state in occupied_states:
+                has_awake_main_house = True
+
+        for entry_data in self.hass.data.get(MODULE_DATA, {}).values():
+            if not isinstance(entry_data, dict):
+                continue
+            other = entry_data.get(DATA_AREA_OBJECT)
+            if other is None:
+                continue
+            if (
+                other.is_meta()
+                and str(getattr(other, "id", "")).lower()
+                in (META_AREA_INTERIOR.lower(), META_AREA_GLOBAL.lower())
+            ):
+                if getattr(other, "lighting_profile", None) == LightingProfile.SLEEP:
+                    return False
+                if getattr(other, "sleep_mode_enabled", False):
+                    return False
+                if getattr(other, "state", None) in occupied_states:
+                    has_awake_main_house = True
+            elif other.is_main_house_area():
+                if (
+                    getattr(other, "state", None) in occupied_states
+                    and getattr(other, "lighting_profile", None) != LightingProfile.SLEEP
+                ):
+                    has_awake_main_house = True
+                    other_ps = getattr(other, "_lighting_profile_sensor", None)
+                    if getattr(other_ps, "_morning_wakeup_disabled_sleep", False):
+                        return True
+
+        return has_awake_main_house
+
     def _is_after_10pm_nighttime(self) -> bool:
         """Return True if automatic night sleep is enabled and current local time is after 10pm (or before morning end hour) at night."""
         if (
@@ -1009,6 +1068,7 @@ class AreaLightingProfileSensor(MagicEntity, SensorEntity):
         if not auto_sleep_enabled:
             return False
 
+        is_bedroom = self._is_bedroom_area()
         raw_explicit_hour = getattr(self.area, "_current_local_hour", None)
         explicit_hour = (
             int(raw_explicit_hour)
@@ -1020,7 +1080,10 @@ class AreaLightingProfileSensor(MagicEntity, SensorEntity):
         if sun_state is None and explicit_hour is None:
             return False
 
-        if sun_state is not None and explicit_hour is None:
+        # For main house areas (non-bedrooms), sunrise ends nighttime sleep.
+        # For bedrooms, sleep mode continues past sunrise until the house wakes up
+        # or the bedroom sleep cutoff hour (default 11:00 AM) is reached.
+        if not is_bedroom and sun_state is not None and explicit_hour is None:
             elevation = sun_state.attributes.get("elevation", 0)
             try:
                 elev_val = float(elevation)
@@ -1047,7 +1110,7 @@ class AreaLightingProfileSensor(MagicEntity, SensorEntity):
                 ),
             )
         )
-        end_hour = int(
+        house_end_hour = int(
             adv_conf.get(
                 CONF_AUTO_SLEEP_END_HOUR,
                 self.area.config.get(
@@ -1055,10 +1118,42 @@ class AreaLightingProfileSensor(MagicEntity, SensorEntity):
                 ),
             )
         )
+        if is_bedroom:
+            end_hour = int(
+                adv_conf.get(
+                    CONF_BEDROOM_SLEEP_END_HOUR,
+                    self.area.config.get(
+                        CONF_BEDROOM_SLEEP_END_HOUR,
+                        adv_conf.get(
+                            CONF_AUTO_SLEEP_END_HOUR,
+                            self.area.config.get(
+                                CONF_AUTO_SLEEP_END_HOUR,
+                                DEFAULT_BEDROOM_SLEEP_END_HOUR,
+                            ),
+                        ),
+                    ),
+                )
+            )
+        else:
+            end_hour = house_end_hour
 
         if start_hour > end_hour:
-            return current_hour >= start_hour or current_hour < end_hour
-        return start_hour <= current_hour < end_hour
+            in_window = current_hour >= start_hour or current_hour < end_hour
+        else:
+            in_window = start_hour <= current_hour < end_hour
+
+        if not in_window:
+            return False
+
+        # In bedrooms during the morning window (before bedroom_sleep_end_hour, e.g. < 11:00 AM),
+        # once the main house has woken up (either after house_end_hour / sunrise with main house
+        # occupancy, or via sustained morning activity in a living area), exit bedroom sleep mode.
+        return not (
+            is_bedroom
+            and current_hour < end_hour
+            and current_hour < start_hour
+            and self._is_main_house_awake_and_occupied()
+        )
 
     def _is_bedroom_area(self) -> bool:
         """Return True if this area is a bedroom, ensuite, or bedroom meta-area."""

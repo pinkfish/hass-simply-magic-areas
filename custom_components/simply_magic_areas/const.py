@@ -198,6 +198,10 @@ CONF_AUTO_SLEEP_AFTER_HOUR, DEFAULT_AUTO_SLEEP_AFTER_HOUR = (
     22,
 )
 CONF_AUTO_SLEEP_END_HOUR, DEFAULT_AUTO_SLEEP_END_HOUR = ("auto_sleep_end_hour", 7)
+CONF_BEDROOM_SLEEP_END_HOUR, DEFAULT_BEDROOM_SLEEP_END_HOUR = (
+    "bedroom_sleep_end_hour",
+    11,
+)
 CONF_SLEEP_MODE, DEFAULT_SLEEP_MODE = ("sleep_mode", False)
 
 CONF_ARRIVAL_PREWARM, DEFAULT_ARRIVAL_PREWARM = ("arrival_prewarm", True)
@@ -730,6 +734,12 @@ ADVANCED_LIGHT_GROUP_FEATURE_SCHEMA: vol.Schema = vol.Schema(
             CONF_MQTT_ROOM_PRESENCE,
             default=DEFAULT_MQTT_ROOM_PRESENCE,
         ): bool,
+        vol.Optional(CONF_AUTO_SLEEP_END_HOUR): vol.All(
+            vol.Coerce(int), vol.Range(min=0, max=23)
+        ),
+        vol.Optional(CONF_BEDROOM_SLEEP_END_HOUR): vol.All(
+            vol.Coerce(int), vol.Range(min=0, max=23)
+        ),
     }
 )
 
@@ -787,6 +797,9 @@ REGULAR_AREA_SCHEMA = vol.Schema(
         vol.Optional(CONF_AUTO_SLEEP_END_HOUR): vol.All(
             vol.Coerce(int), vol.Range(min=0, max=23)
         ),
+        vol.Optional(CONF_BEDROOM_SLEEP_END_HOUR): vol.All(
+            vol.Coerce(int), vol.Range(min=0, max=23)
+        ),
         vol.Optional(CONF_ENABLED_FEATURES, default={}): FEATURES_SCHEMA,
         vol.Optional(
             CONF_CLEAR_TIMEOUT, default=DEFAULT_CLEAR_TIMEOUT
@@ -834,6 +847,9 @@ META_AREA_SCHEMA = vol.Schema(
             vol.Coerce(int), vol.Range(min=0, max=23)
         ),
         vol.Optional(CONF_AUTO_SLEEP_END_HOUR): vol.All(
+            vol.Coerce(int), vol.Range(min=0, max=23)
+        ),
+        vol.Optional(CONF_BEDROOM_SLEEP_END_HOUR): vol.All(
             vol.Coerce(int), vol.Range(min=0, max=23)
         ),
         vol.Optional(CONF_ENABLED_FEATURES, default={}): FEATURES_SCHEMA,
@@ -908,6 +924,7 @@ OPTIONS_AREA_META = [
     (CONF_EXTENDED_TIMEOUT, DEFAULT_EXTENDED_TIMEOUT, int),
     (CONF_ICON, DEFAULT_ICON, str),
     (sleep_lights.state_dim_level(), sleep_lights.default_dim_level, float),
+    (CONF_BEDROOM_SLEEP_END_HOUR, DEFAULT_BEDROOM_SLEEP_END_HOUR, int),
     (accented_lights.entity_name(), "", cv.entity_id),
     (accented_lights.state_dim_level(), accented_lights.default_dim_level, float),
     (CONF_DARK_LUX_FLOOR, DEFAULT_DARK_LUX_FLOOR, int),
@@ -917,6 +934,7 @@ OPTIONS_AREA_META = [
 INHERITABLE_CONF_KEYS = {
     sleep_lights.entity_name(),
     sleep_lights.state_dim_level(),
+    CONF_BEDROOM_SLEEP_END_HOUR,
     bright_lights.entity_name(),
     bright_lights.state_dim_level(),
     accented_lights.entity_name(),

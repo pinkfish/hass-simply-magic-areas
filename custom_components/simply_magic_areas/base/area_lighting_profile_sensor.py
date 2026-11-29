@@ -53,6 +53,7 @@ from ..const import (
     DEFAULT_DAYLIGHT_HISTORY_DAYS,
     DEFAULT_DAYLIGHT_LUX_LEVEL,
     DEFAULT_LEARN_DAYLIGHT_LUX,
+    DEFAULT_PRESENCE_DEVICE_PLATFORMS,
     DEFAULT_SLEEP_MODE,
     INVALID_STATES,
     META_AREA_BEDROOMS,
@@ -297,12 +298,14 @@ class AreaLightingProfileSensor(MagicEntity, SensorEntity):
         )
         tracked_entities.append(local_lux_sensor)
 
-        # 2. Area light group and member/child lights (to detect when lights turn on/off)
+        # 2. Area light group and member/child lights and bedroom presence entities (to detect when lights turn on/off or movement is sensed)
         local_light_group = self.area.simply_magic_entity_id(
             LIGHT_DOMAIN, EntityNames.LIGHT
         )
         tracked_entities.append(local_light_group)
         tracked_entities.extend(self._get_bedroom_light_entities())
+        if self._is_bedroom_area():
+            tracked_entities.extend(self._get_bedroom_activity_entities())
 
         # 3. Solar tracking entity and local/house state sensors
         tracked_entities.append("sun.sun")
@@ -988,6 +991,144 @@ class AreaLightingProfileSensor(MagicEntity, SensorEntity):
         self._bedroom_light_was_on = self._is_any_bedroom_light_on()
         self.refresh_profile()
 
+    def _get_bedroom_activity_entities(self) -> list[str]:
+        """Return state sensors, light entities, and presence/motion sensors for this bedroom/suite."""
+        activity_ids: list[str] = list(self._get_bedroom_light_entities())
+        local_state = self.area.simply_magic_entity_id(
+            SENSOR_DOMAIN, EntityNames.STATE
+        )
+        if local_state and local_state not in activity_ids:
+            activity_ids.append(local_state)
+
+        areas_to_check: list[MagicArea] = [self.area]
+        child_slugs: list[str] = []
+        is_meta_fn = getattr(self.area, "is_meta", None)
+        get_children_fn = getattr(self.area, "get_child_areas", None)
+        if (
+            callable(is_meta_fn)
+            and is_meta_fn() is True
+            and callable(get_children_fn)
+        ):
+            children = get_children_fn()
+            if isinstance(children, list):
+                child_slugs.extend(str(c) for c in children if c)
+        elif isinstance(getattr(self.area, "config", None), dict):
+            configured_children = self.area.config.get(CONF_CHILD_AREAS, [])
+            if isinstance(configured_children, list):
+                child_slugs.extend(str(c) for c in configured_children if c)
+
+        for child_slug in child_slugs:
+            child_state_id = self.area.simply_magic_entity_id(
+                SENSOR_DOMAIN, EntityNames.STATE, area_name=child_slug
+            )
+            if child_state_id and child_state_id not in activity_ids:
+                activity_ids.append(child_state_id)
+            for entry_data in self.hass.data.get(MODULE_DATA, {}).values():
+                if not isinstance(entry_data, dict):
+                    continue
+                child_area = entry_data.get(DATA_AREA_OBJECT)
+                if child_area is not None and (
+                    getattr(child_area, "slug", None) == child_slug
+                    or getattr(child_area, "id", None) == child_slug
+                    or str(getattr(child_area, "name", "")).lower()
+                    == child_slug.lower()
+                ) and child_area not in areas_to_check:
+                    areas_to_check.append(child_area)
+
+        for area_obj in areas_to_check:
+            entities_dict = getattr(area_obj, "entities", None)
+            if not isinstance(entities_dict, dict):
+                continue
+            for platform in DEFAULT_PRESENCE_DEVICE_PLATFORMS:
+                for ent in entities_dict.get(platform, []):
+                    ent_id = ent.get(ATTR_ENTITY_ID) if isinstance(ent, dict) else None
+                    if ent_id and ent_id not in activity_ids:
+                        activity_ids.append(ent_id)
+        return activity_ids
+
+    def _has_bedroom_activity(self) -> bool:
+        """Return True if there is active light or movement/presence sensed in this bedroom or its child rooms."""
+        if self._is_any_bedroom_light_on():
+            return True
+
+        occupied_states = {
+            AreaState.AREA_STATE_OCCUPIED,
+            "occupied",
+            STATE_ON,
+            "playing",
+            "open",
+        }
+        if getattr(self.area, "state", None) == AreaState.AREA_STATE_OCCUPIED:
+            return True
+
+        local_state_id = self.area.simply_magic_entity_id(
+            SENSOR_DOMAIN, EntityNames.STATE
+        )
+        local_st = self.hass.states.get(local_state_id)
+        if local_st is not None and local_st.state == AreaState.AREA_STATE_OCCUPIED:
+            return True
+
+        child_slugs: list[str] = []
+        is_meta_fn = getattr(self.area, "is_meta", None)
+        get_children_fn = getattr(self.area, "get_child_areas", None)
+        if (
+            callable(is_meta_fn)
+            and is_meta_fn() is True
+            and callable(get_children_fn)
+        ):
+            children = get_children_fn()
+            if isinstance(children, list):
+                child_slugs.extend(str(c) for c in children if c)
+        elif isinstance(getattr(self.area, "config", None), dict):
+            configured_children = self.area.config.get(CONF_CHILD_AREAS, [])
+            if isinstance(configured_children, list):
+                child_slugs.extend(str(c) for c in configured_children if c)
+
+        areas_to_check: list[MagicArea] = [self.area]
+        for child_slug in child_slugs:
+            child_state_id = self.area.simply_magic_entity_id(
+                SENSOR_DOMAIN, EntityNames.STATE, area_name=child_slug
+            )
+            child_st = self.hass.states.get(child_state_id)
+            if child_st is not None and child_st.state == AreaState.AREA_STATE_OCCUPIED:
+                return True
+            for entry_data in self.hass.data.get(MODULE_DATA, {}).values():
+                if not isinstance(entry_data, dict):
+                    continue
+                child_area = entry_data.get(DATA_AREA_OBJECT)
+                if child_area is not None and (
+                    getattr(child_area, "slug", None) == child_slug
+                    or getattr(child_area, "id", None) == child_slug
+                    or str(getattr(child_area, "name", "")).lower()
+                    == child_slug.lower()
+                ):
+                    if getattr(child_area, "state", None) == AreaState.AREA_STATE_OCCUPIED:
+                        return True
+                    if child_area not in areas_to_check:
+                        areas_to_check.append(child_area)
+
+        for area_obj in areas_to_check:
+            state_sensor = getattr(area_obj, "_state_sensor", None)
+            if state_sensor is not None:
+                active_sensors = getattr(
+                    state_sensor, "_attr_extra_state_attributes", {}
+                ).get("active_sensors")
+                if active_sensors:
+                    return True
+            entities_dict = getattr(area_obj, "entities", None)
+            if not isinstance(entities_dict, dict):
+                continue
+            for platform in DEFAULT_PRESENCE_DEVICE_PLATFORMS:
+                for ent in entities_dict.get(platform, []):
+                    ent_id = ent.get(ATTR_ENTITY_ID) if isinstance(ent, dict) else None
+                    if not ent_id:
+                        continue
+                    st = self.hass.states.get(ent_id)
+                    if st is not None and st.state in occupied_states:
+                        return True
+
+        return False
+
     def _is_main_house_awake_and_occupied(self) -> bool:
         """Return True if the main house has woken up (not in sleep mode and currently occupied)."""
         occupied_states = {
@@ -1146,13 +1287,15 @@ class AreaLightingProfileSensor(MagicEntity, SensorEntity):
             return False
 
         # In bedrooms during the morning window (before bedroom_sleep_end_hour, e.g. < 11:00 AM),
-        # once the main house has woken up (either after house_end_hour / sunrise with main house
-        # occupancy, or via sustained morning activity in a living area), exit bedroom sleep mode.
+        # exit bedroom sleep mode only when BOTH the main house has woken up AND there has been
+        # activity in the bedroom (lights turned on or movement/presence sensed), OR when it is
+        # at or after bedroom_sleep_end_hour (handled by `not in_window` above).
         return not (
             is_bedroom
             and current_hour < end_hour
             and current_hour < start_hour
             and self._is_main_house_awake_and_occupied()
+            and self._has_bedroom_activity()
         )
 
     def _is_bedroom_area(self) -> bool:

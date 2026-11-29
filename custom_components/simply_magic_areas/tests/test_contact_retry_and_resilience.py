@@ -4457,8 +4457,9 @@ async def test_bedroom_sleep_remains_active_until_house_wakes_up_or_11am_cutoff(
     assert bedrooms_ps._calculate_lighting_profile() == LightingProfile.SLEEP
     assert bed_ps._calculate_lighting_profile() == LightingProfile.SLEEP
 
-    # 3. At 8:30 AM, someone enters the Kitchen -> main house wakes up (occupied & not in sleep):
-    #    Bedrooms now exit SLEEP mode -> STANDARD!
+    # 3. At 8:30 AM, someone enters the Kitchen -> main house wakes up (occupied & not in sleep),
+    #    HOWEVER there has been NO activity in the bedroom yet (no bedroom lights on and no bedroom movement):
+    #    Bedrooms MUST STAY in SLEEP mode because bedroom sleep is not 100% tied to main house awakeness!
     kitchen.state = AreaState.AREA_STATE_OCCUPIED
     kitchen.lighting_profile = LightingProfile.STANDARD
     interior.state = AreaState.AREA_STATE_OCCUPIED
@@ -4466,6 +4467,22 @@ async def test_bedroom_sleep_remains_active_until_house_wakes_up_or_11am_cutoff(
         "sensor.simply_magic_areas_state_interior", AreaState.AREA_STATE_OCCUPIED
     )
     assert bedrooms_ps._is_main_house_awake_and_occupied() is True
+    assert bedrooms_ps._has_bedroom_activity() is False
+    assert bedrooms_ps._is_after_10pm_nighttime() is True
+    bedrooms_ps.refresh_profile()
+    bed_ps.refresh_profile()
+    assert bedrooms_meta.lighting_profile == LightingProfile.SLEEP
+    assert main_bedroom.lighting_profile == LightingProfile.SLEEP
+    assert hass.states.get(bedrooms_sw.entity_id).state == STATE_ON
+
+    # 3b. Now someone in the bedroom moves or turns on a bedroom light while the main house is awake:
+    #     Bedrooms now exit SLEEP mode -> STANDARD!
+    main_bedroom.state = AreaState.AREA_STATE_OCCUPIED
+    hass.states.async_set(
+        "sensor.simply_magic_areas_state_main_bedroom", AreaState.AREA_STATE_OCCUPIED
+    )
+    assert bedrooms_ps._has_bedroom_activity() is True
+    assert bed_ps._has_bedroom_activity() is True
     assert bedrooms_ps._is_after_10pm_nighttime() is False
     bedrooms_ps.refresh_profile()
     bed_ps.refresh_profile()
@@ -4474,7 +4491,11 @@ async def test_bedroom_sleep_remains_active_until_house_wakes_up_or_11am_cutoff(
     assert hass.states.get(bedrooms_sw.entity_id).state == STATE_OFF
 
     # 4. Also verify configurable bedroom cutoff time (default 11:00 AM, or custom e.g. 10:00 AM)
-    #    even if the main house remains completely unoccupied all morning:
+    #    even if the main house and bedroom remain completely unoccupied all morning:
+    main_bedroom.state = AreaState.AREA_STATE_CLEAR
+    hass.states.async_set(
+        "sensor.simply_magic_areas_state_main_bedroom", AreaState.AREA_STATE_CLEAR
+    )
     kitchen.state = AreaState.AREA_STATE_CLEAR
     interior.state = AreaState.AREA_STATE_CLEAR
     hass.states.async_set(

@@ -4734,9 +4734,9 @@ class AreaLightGroup(MagicEntity, LightGroup):
                 other_area = entry_data.get(DATA_AREA_OBJECT)
                 if other_area is not None and (
                     other_area.is_main_house_area()
-                    or other_area.is_bedroom_or_ensuite()
                     or (
                         other_area.is_meta()
+                        and not other_area.is_bedroom_meta()
                         and not other_area.is_exterior()
                     )
                 ):

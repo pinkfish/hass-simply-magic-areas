@@ -44,17 +44,23 @@ from ..const import (
     ATTR_PRESENCE_SENSORS,
     BEDROOM_AREA_KEYWORDS,
     BINARY_SENSOR_DOMAIN,
+    CLIMATE_DOMAIN,
+    CONF_AGGREGATION,
     CONF_BRIGHT_LUX_THRESHOLD,
     CONF_CHILD_AREAS,
+    CONF_COVER_GROUPS,
     CONF_ENABLED_FEATURES,
     CONF_EXCLUDE_ENTITIES,
     CONF_FAN_CONTROL,
     CONF_FEATURE_ADVANCED_LIGHT_GROUPS,
+    CONF_FEATURE_CLIMATE_GROUPS,
     CONF_FEATURE_GROUP_CREATION,
+    CONF_FEATURE_HEALTH,
     CONF_FEATURE_HUMIDITY,
     CONF_ID,
     CONF_INCLUDE_ENTITIES,
     CONF_LIGHT_CONTROL,
+    CONF_MEDIA_PLAYER_GROUPS,
     CONF_MQTT_ROOM_PRESENCE,
     CONF_NAME,
     CONF_PRESENCE_DEVICE_PLATFORMS,
@@ -65,6 +71,7 @@ from ..const import (
     CONF_TYPE,
     CONF_UNOCCUPIED_WHEN_LIGHTS_OFF,
     CONTACT_SENSOR_DEVICE_CLASSES,
+    COVER_DOMAIN,
     DATA_AREA_OBJECT,
     DEFAULT_BRIGHT_LUX_THRESHOLD,
     DEFAULT_FAN_CONTROL,
@@ -77,10 +84,12 @@ from ..const import (
     DOMAIN,
     EVENT_MAGICAREAS_AREA_READY,
     EVENT_MAGICAREAS_READY,
+    FAN_DOMAIN,
     INHERITABLE_CONF_KEYS,
     MAGIC_AREAS_COMPONENTS,
     MAGIC_AREAS_COMPONENTS_META,
     MAGIC_DEVICE_ID_PREFIX,
+    MEDIA_PLAYER_DOMAIN,
     META_AREA_BEDROOMS,
     META_AREA_EXTERIOR,
     META_AREA_GLOBAL,
@@ -299,15 +308,61 @@ class MagicArea(object):  # noqa: UP004
         return options.get(feature, {})
 
     def available_platforms(self) -> list[str]:
-        """Return the available platforms for this area."""
-        available_platforms = []
+        """Return only the active platforms needed for this area to minimize startup overhead."""
+        base_platforms = (
+            MAGIC_AREAS_COMPONENTS_META
+            if self.is_meta()
+            else MAGIC_AREAS_COMPONENTS
+        )
+        active_platforms: list[str] = []
+        for platform in base_platforms:
+            if platform in (SWITCH_DOMAIN, SENSOR_DOMAIN):
+                active_platforms.append(platform)
+            elif platform == LIGHT_DOMAIN:
+                if (
+                    self.is_meta()
+                    or self.has_entities(LIGHT_DOMAIN)
+                    or self.has_entities(DOMAIN + LIGHT_DOMAIN)
+                ):
+                    active_platforms.append(platform)
+            elif platform == FAN_DOMAIN:
+                if (
+                    not self.is_meta()
+                    and (
+                        self.has_entities(FAN_DOMAIN)
+                        or self.has_entities(DOMAIN + FAN_DOMAIN)
+                    )
+                ):
+                    active_platforms.append(platform)
+            elif platform == BINARY_SENSOR_DOMAIN:
+                if (
+                    self.has_feature(CONF_AGGREGATION)
+                    or self.has_feature(CONF_FEATURE_HEALTH)
+                    or self.has_entities(DOMAIN + BINARY_SENSOR_DOMAIN)
+                ):
+                    active_platforms.append(platform)
+            elif platform == COVER_DOMAIN:
+                if (
+                    self.has_feature(CONF_COVER_GROUPS)
+                    or self.has_entities(DOMAIN + COVER_DOMAIN)
+                ):
+                    active_platforms.append(platform)
+            elif platform == CLIMATE_DOMAIN:
+                if (
+                    self.has_feature(CONF_FEATURE_CLIMATE_GROUPS)
+                    or self.has_entities(DOMAIN + CLIMATE_DOMAIN)
+                ):
+                    active_platforms.append(platform)
+            elif platform == MEDIA_PLAYER_DOMAIN:
+                if (
+                    self.has_feature(CONF_MEDIA_PLAYER_GROUPS)
+                    or self.has_entities(DOMAIN + MEDIA_PLAYER_DOMAIN)
+                ):
+                    active_platforms.append(platform)
+            else:
+                active_platforms.append(platform)
 
-        if self.is_meta():
-            available_platforms = MAGIC_AREAS_COMPONENTS_META
-        else:
-            available_platforms = MAGIC_AREAS_COMPONENTS
-
-        return available_platforms
+        return active_platforms
 
     @property
     def area_type(self) -> str:

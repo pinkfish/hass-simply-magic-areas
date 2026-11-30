@@ -111,18 +111,24 @@ class AreaLightingProfileSensor(MagicEntity, SensorEntity):
         await super().async_added_to_hass()
         self.area._lighting_profile_sensor = self  # type: ignore[attr-defined]
         await self._restore_state()
-        await self._async_load_multiday_daylight_history()
         await self._setup_listeners()
 
         self._update_historical_daylight()
 
-        # Perform initial profile evaluation
+        # Perform initial profile evaluation immediately without blocking on 14-day recorder SQL query
         initial_profile = self._calculate_lighting_profile()
         self._attr_native_value = initial_profile
         self.area.lighting_profile = initial_profile
         self._sync_area_state_sensor_profile(initial_profile)
         self._update_extra_state_attributes()
         self.schedule_update_ha_state()
+
+        if (
+            self.hass is not None
+            and "recorder" in self.hass.config.components
+            and not self._daily_daylight_peaks
+        ):
+            self.hass.async_create_task(self._async_load_multiday_daylight_history())
 
         _LOGGER.debug(
             "%s: Lighting profile sensor initialized [profile=%s, historical_daylight=%s, windowless=%s]",
@@ -247,6 +253,8 @@ class AreaLightingProfileSensor(MagicEntity, SensorEntity):
             if computed is not None and computed > dark_floor:
                 self._historical_daylight_lux = computed
                 self.area.historical_daylight_lux = computed
+                self._update_extra_state_attributes()
+                self.refresh_profile()
         except Exception as err:  # noqa: BLE001
             _LOGGER.debug(
                 "%s: Multi-day recorder daylight lookup skipped: %s",

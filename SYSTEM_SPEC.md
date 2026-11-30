@@ -111,6 +111,11 @@ sequenceDiagram
 ```
 
 - **Dynamic Device Registry Tracking (`EVENT_DEVICE_REGISTRY_UPDATED`)**: Simply Magic Areas listens for device area reassignments in Home Assistant's Device Registry. When a physical device is moved between areas, affected area config entries reload automatically without requiring a Home Assistant restart.
+- **Fast Non-Blocking Startup, Coalesced Meta-Area Reloads, Selective Platform Forwarding & Background Recorder History**:
+  - `async_setup_entry()` initializes areas immediately during Home Assistant's parallel Stage 2 config-entry setup rather than waiting for `EVENT_HOMEASSISTANT_STARTED` (falling back to `EntityRegistry` metadata when entity states are not yet populated).
+  - Meta-Area reloads triggered as child rooms initialize are coalesced into a single end-of-batch async reload pass (`_schedule_coalesced_meta_reload`), eliminating the $O(N)$ cascading reload storm across 20+ rooms.
+  - `MagicArea.available_platforms()` selectively forwards only the platforms actually used or enabled for each area (skipping unused `cover`, `climate`, `media_player`, `binary_sensor`, `fan`, and `light` platform setups when an area has no corresponding entities or enabled features).
+  - `AreaLightingProfileSensor` evaluates and publishes its initial lighting profile immediately from restored state attributes and loads 14-day recorder SQL history asynchronously in the background (`hass.async_create_task`) only when `_daily_daylight_peaks` was not already restored.
 
 ---
 

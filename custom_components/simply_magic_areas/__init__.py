@@ -1,11 +1,9 @@
 """Magic Areas component for Home Assistant."""
 
 import logging
-from collections import defaultdict
 from datetime import UTC, datetime
 
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import EVENT_HOMEASSISTANT_STARTED
 from homeassistant.core import Event, HomeAssistant, callback
 from homeassistant.helpers.area_registry import async_get as async_get_ar
 from homeassistant.helpers.device_registry import (
@@ -41,6 +39,61 @@ from .const import (
 from .util import get_meta_area_object
 
 _LOGGER = logging.getLogger(__name__)
+DATA_PENDING_META_RELOADS = "simply_magic_areas_pending_meta_reloads"
+DATA_META_RELOAD_TASK = "simply_magic_areas_meta_reload_task"
+
+
+def _schedule_coalesced_meta_reload(hass: HomeAssistant, meta_entry_id: str) -> None:
+    """Coalesce Meta-Area reloads across a startup batch so 25 rooms do not reload Meta-Areas 25 times."""
+    if hass.data.get("simply_magic_areas_bulk_reload"):
+        return
+    pending: set[str] = hass.data.setdefault(DATA_PENDING_META_RELOADS, set())
+    pending.add(meta_entry_id)
+
+    existing_task = hass.data.get(DATA_META_RELOAD_TASK)
+    if existing_task is not None and not existing_task.done():
+        return
+
+    async def _flush_pending_meta_reloads() -> None:
+        try:
+            if hass.data.get("simply_magic_areas_bulk_reload"):
+                return
+            to_reload = list(hass.data.pop(DATA_PENDING_META_RELOADS, set()))
+            if not to_reload:
+                return
+            hass.data["simply_magic_areas_bulk_reload"] = True
+            try:
+                global_entry_id: str | None = None
+                for entry_id in to_reload:
+                    area_info = hass.data.get(MODULE_DATA, {}).get(entry_id)
+                    area_obj = (
+                        area_info.get(DATA_AREA_OBJECT)
+                        if isinstance(area_info, dict)
+                        else None
+                    )
+                    if (
+                        area_obj is not None
+                        and str(getattr(area_obj, "id", "")).lower()
+                        == META_AREA_GLOBAL.lower()
+                    ):
+                        global_entry_id = entry_id
+                        continue
+                    if hass.config_entries.async_get_entry(entry_id) is not None:
+                        await hass.config_entries.async_reload(entry_id)
+                if (
+                    global_entry_id is not None
+                    and hass.config_entries.async_get_entry(global_entry_id) is not None
+                ):
+                    await hass.config_entries.async_reload(global_entry_id)
+            finally:
+                hass.data.pop("simply_magic_areas_bulk_reload", None)
+        finally:
+            hass.data.pop(DATA_META_RELOAD_TASK, None)
+
+    hass.data[DATA_META_RELOAD_TASK] = hass.async_create_task(
+        _flush_pending_meta_reloads()
+    )
+
 
 
 async def async_setup_entry(
@@ -132,17 +185,14 @@ async def async_setup_entry(
         )
         magic_area.loaded_platforms.extend(magic_area.available_platforms())
 
-        #  Conditional reload of related meta-areas
-
-        # Populate dict with all meta-areas with ID as key
-        meta_areas: dict[str, MagicArea] = defaultdict()
+        # Conditional reload of related meta-areas (coalesced across startup batch)
+        meta_areas: dict[str, MagicArea] = {}
 
         for area in hass.data[MODULE_DATA].values():
             area_obj = area[DATA_AREA_OBJECT]
             if area_obj is not None and area_obj.is_meta():
                 meta_areas[area_obj.id] = area_obj
 
-        # Handle non-meta areas
         if not magic_area.is_meta():
             if magic_area.is_exterior():
                 meta_area_key = META_AREA_EXTERIOR.lower()
@@ -153,14 +203,15 @@ async def async_setup_entry(
 
             if meta_area_key in meta_areas:
                 meta_area_object = meta_areas[meta_area_key]
-
-                if (
-                    meta_area_object.initialized
-                    and not hass.data.get("simply_magic_areas_bulk_reload")
-                ):
-                    await hass.config_entries.async_reload(
-                        meta_area_object.hass_config.entry_id
+                if meta_area_object.initialized:
+                    _schedule_coalesced_meta_reload(
+                        hass, meta_area_object.hass_config.entry_id
                     )
+            global_key = META_AREA_GLOBAL.lower()
+            if global_key in meta_areas and meta_areas[global_key].initialized:
+                _schedule_coalesced_meta_reload(
+                    hass, meta_areas[global_key].hass_config.entry_id
+                )
         else:
             META_AREA_GLOBAL_ID = META_AREA_GLOBAL.lower()
 
@@ -168,25 +219,19 @@ async def async_setup_entry(
                 magic_area.id != META_AREA_GLOBAL_ID
                 and META_AREA_GLOBAL_ID in meta_areas
                 and meta_areas[META_AREA_GLOBAL_ID].initialized
-                and not hass.data.get("simply_magic_areas_bulk_reload")
             ):
-                await hass.config_entries.async_reload(
-                    meta_areas[META_AREA_GLOBAL_ID].hass_config.entry_id
+                _schedule_coalesced_meta_reload(
+                    hass, meta_areas[META_AREA_GLOBAL_ID].hass_config.entry_id
                 )
 
     hass.data.setdefault(MODULE_DATA, {})
 
-    # hass.data.setdefault(MODULE_DATA, {})
     area_id = config_entry.data[CONF_ID]
     area_name = config_entry.data[CONF_NAME]
 
-    # Wait for Hass to have started before setting up.
-    if hass.is_running:
-        await _async_setup_integration()
-    else:
-        hass.bus.async_listen_once(
-            EVENT_HOMEASSISTANT_STARTED, _async_setup_integration
-        )
+    # Set up immediately during Home Assistant's normal config entry setup phase
+    # (Entities fall back to EntityRegistry metadata if sensor states are not yet populated).
+    await _async_setup_integration()
 
     return True
 
@@ -259,6 +304,10 @@ async def async_unload_entry(hass: HomeAssistant, config_entry: ConfigEntry) -> 
 
     if not data:
         hass.data.pop(MODULE_DATA)
+        old_task = hass.data.pop(DATA_META_RELOAD_TASK, None)
+        if old_task is not None and not old_task.done():
+            old_task.cancel()
+        hass.data.pop(DATA_PENDING_META_RELOADS, None)
 
     return all_unloaded
 

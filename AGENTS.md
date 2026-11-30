@@ -12,8 +12,11 @@ Before considering any task, feature, bugfix, or refactor complete, you **must**
 1. **[SYSTEM_SPEC.md](SYSTEM_SPEC.md)**: Update the technical specification to cover any new or modified behavior, occupancy/state rules, lighting profiles, configuration options, default values, state attributes, entity platforms, or heuristics.
 2. **User & Feature Documentation**: Update [README.md](README.md), [info.md](info.md), and the relevant guides in [docs/](docs/) (e.g., [docs/lighting_and_presence.md](docs/lighting_and_presence.md), [docs/climate_and_ventilation.md](docs/climate_and_ventilation.md), [docs/advanced_features.md](docs/advanced_features.md)) and [designs/](designs/) whenever user-facing behavior or options change.
 3. **[tasks.md](tasks.md)**: Record completed work and roadmap updates in [tasks.md](tasks.md).
+4. **Companion Lovelace Card Synchronization (`../hass-simply-magic-areas-card`)**:
+   - The Simply Magic Areas integration (`hass-magic_areas`) and its companion Lovelace custom card (`../hass-simply-magic-areas-card`, repository `pinkfish/hass-simply-magic-areas-card`) **MUST be kept 100% in sync at all times**.
+   - Whenever any change is made to area states (`AreaState`), lighting profiles (`LightingProfile`), entity naming/unique IDs/translation keys (`EntityNames`), device identifiers, state attributes (e.g. `lighting_profile`, `manual_control`, `exterior_override_until_sleep`), switches (`system_control`, `sleep_mode`, `exterior_sleep_override`), or user-facing control mechanisms in `hass-magic_areas`, you **must** inspect and synchronously update `../hass-simply-magic-areas-card` (`src/simply-magic-area-card.ts`, `src/internal/simply_magic.ts`, `src/internal/types.ts`, `README.md`) and verify its build (`npm run build`).
 
-> **Invariant**: Code, [SYSTEM_SPEC.md](SYSTEM_SPEC.md), and documentation must never drift out of sync. Never commit or finalize code changes without updating [SYSTEM_SPEC.md](SYSTEM_SPEC.md) to reflect them.
+> **Invariant**: Code, [SYSTEM_SPEC.md](SYSTEM_SPEC.md), documentation, and the companion card (`../hass-simply-magic-areas-card`) must never drift out of sync. Never commit or finalize code changes without updating [SYSTEM_SPEC.md](SYSTEM_SPEC.md) and keeping `../hass-simply-magic-areas-card` synchronized.
 
 ---
 

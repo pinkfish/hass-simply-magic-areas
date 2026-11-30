@@ -55,6 +55,7 @@ from ..const import (
     DEFAULT_LEARN_DAYLIGHT_LUX,
     DEFAULT_PRESENCE_DEVICE_PLATFORMS,
     DEFAULT_SLEEP_MODE,
+    DEFAULT_STUCK_MOTION_SENSOR_TIMEOUT,
     INVALID_STATES,
     META_AREA_BEDROOMS,
     META_AREA_EXTERIOR,
@@ -1137,6 +1138,79 @@ class AreaLightingProfileSensor(MagicEntity, SensorEntity):
 
         return False
 
+    def _is_area_actively_occupied_not_stuck(self, area_obj: MagicArea) -> bool:
+        """Return True if an area has an ON light or a non-stuck active presence sensor."""
+        state_sensor = getattr(area_obj, "_state_sensor", None)
+        if state_sensor is not None and callable(
+            getattr(state_sensor, "_is_any_area_light_on", None)
+        ):
+            if state_sensor._is_any_area_light_on():
+                return True
+        else:
+            entities_dict = getattr(area_obj, "entities", None)
+            if isinstance(entities_dict, dict):
+                for ent in entities_dict.get(LIGHT_DOMAIN, []):
+                    ent_id = ent.get(ATTR_ENTITY_ID) if isinstance(ent, dict) else None
+                    if ent_id:
+                        st = self.hass.states.get(ent_id)
+                        if st is not None and st.state == STATE_ON:
+                            return True
+            area_lg = area_obj.simply_magic_entity_id(LIGHT_DOMAIN, EntityNames.LIGHT)
+            lg_st = self.hass.states.get(area_lg)
+            if lg_st is not None and lg_st.state == STATE_ON:
+                return True
+
+        # Check configured presence sensors on the area
+        sensor_ids: list[str] = []
+        if state_sensor is not None and getattr(state_sensor, "_sensors", None):
+            sensor_ids.extend(state_sensor._sensors)
+        else:
+            entities_dict = getattr(area_obj, "entities", None)
+            if isinstance(entities_dict, dict):
+                for platform in DEFAULT_PRESENCE_DEVICE_PLATFORMS:
+                    for ent in entities_dict.get(platform, []):
+                        ent_id = (
+                            ent.get(ATTR_ENTITY_ID) if isinstance(ent, dict) else None
+                        )
+                        if ent_id and ent_id not in sensor_ids:
+                            sensor_ids.append(ent_id)
+
+        if not sensor_ids:
+            # No explicit presence sensors attached (e.g. unit test mock area) — trust area.state
+            return True
+
+        now = datetime.now(UTC)
+        for sid in sensor_ids:
+            st = self.hass.states.get(sid)
+            if st is None or st.state in INVALID_STATES or st.state == STATE_OFF:
+                continue
+            if (
+                state_sensor is not None
+                and callable(getattr(state_sensor, "_is_contact_sensor", None))
+                and state_sensor._is_contact_sensor(sid, st)
+            ):
+                continue
+            if (
+                state_sensor is not None
+                and callable(
+                    getattr(state_sensor, "_is_stuck_pir_motion_sensor", None)
+                )
+                and state_sensor._is_stuck_pir_motion_sensor(sid, st)
+            ):
+                continue
+            else:
+                last_changed = getattr(st, "last_changed", None)
+                if (
+                    isinstance(last_changed, datetime)
+                    and "motion" in sid.lower()
+                    and (now - last_changed).total_seconds()
+                    > DEFAULT_STUCK_MOTION_SENSOR_TIMEOUT
+                ):
+                    continue
+            return True
+
+        return False
+
     def _is_main_house_awake_and_occupied(self) -> bool:
         """Return True if the main house has woken up (not in sleep mode and currently occupied)."""
         occupied_states = {
@@ -1144,6 +1218,7 @@ class AreaLightingProfileSensor(MagicEntity, SensorEntity):
             "occupied",
         }
         has_awake_main_house = False
+        loaded_main_house_areas: list[MagicArea] = []
 
         for meta_slug in (META_AREA_INTERIOR.lower(), META_AREA_GLOBAL.lower()):
             meta_state_id = self.area.simply_magic_entity_id(
@@ -1183,14 +1258,24 @@ class AreaLightingProfileSensor(MagicEntity, SensorEntity):
                 if getattr(other, "state", None) in occupied_states:
                     has_awake_main_house = True
             elif other.is_main_house_area():
+                loaded_main_house_areas.append(other)
                 if (
                     getattr(other, "state", None) in occupied_states
                     and getattr(other, "lighting_profile", None) != LightingProfile.SLEEP
+                    and self._is_area_actively_occupied_not_stuck(other)
                 ):
                     has_awake_main_house = True
                     other_ps = getattr(other, "_lighting_profile_sensor", None)
                     if getattr(other_ps, "_morning_wakeup_disabled_sleep", False):
                         return True
+
+        if loaded_main_house_areas:
+            return any(
+                getattr(a, "state", None) in occupied_states
+                and getattr(a, "lighting_profile", None) != LightingProfile.SLEEP
+                and self._is_area_actively_occupied_not_stuck(a)
+                for a in loaded_main_house_areas
+            )
 
         return has_awake_main_house
 
@@ -1294,13 +1379,16 @@ class AreaLightingProfileSensor(MagicEntity, SensorEntity):
         if not in_window:
             return False
 
-        # In bedrooms during the morning window (before bedroom_sleep_end_hour, e.g. < 11:00 AM),
-        # exit bedroom sleep mode only when BOTH the main house has woken up AND there has been
-        # activity in the bedroom (lights turned on or movement/presence sensed), OR when it is
-        # at or after bedroom_sleep_end_hour (handled by `not in_window` above).
+        # In bedrooms during the morning window (from house_end_hour e.g. 7:00 AM up to
+        # bedroom_sleep_end_hour e.g. 11:00 AM), exit bedroom sleep mode only when BOTH
+        # the main house has woken up AND there has been activity in the bedroom (lights
+        # turned on or movement/presence sensed), OR when it is at or after
+        # bedroom_sleep_end_hour (handled by `not in_window` above).
+        # Deep nighttime (between start_hour e.g. 10:00 PM and house_end_hour e.g. 7:00 AM,
+        # including 12:00 AM - 6:59 AM) never triggers the morning bedroom wake-up check.
         return not (
             is_bedroom
-            and current_hour < end_hour
+            and house_end_hour <= current_hour < end_hour
             and current_hour < start_hour
             and self._is_main_house_awake_and_occupied()
             and self._has_bedroom_activity()
@@ -1456,6 +1544,7 @@ class AreaLightingProfileSensor(MagicEntity, SensorEntity):
             main_house_areas
             and all(
                 getattr(a, "state", None) in unoccupied_states
+                or not self._is_area_actively_occupied_not_stuck(a)
                 for a in main_house_areas
             )
         )

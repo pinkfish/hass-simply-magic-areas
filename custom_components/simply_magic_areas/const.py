@@ -215,6 +215,7 @@ CONF_EXTENDED_WARNING_DIM, DEFAULT_EXTENDED_WARNING_DIM = (
 )
 CONF_ALL_AWAY_SWEEP, DEFAULT_ALL_AWAY_SWEEP = ("all_away_sweep", True)
 CONF_SLEEP_WAKEUP_DELAY, DEFAULT_SLEEP_WAKEUP_DELAY = ("sleep_wakeup_delay", 300)
+DEFAULT_STUCK_MOTION_SENSOR_TIMEOUT = 3600  # 1 hour max stuck PIR motion sensor timeout when room lights are off
 
 CONF_HVAC_RUN_OVERHEAD_FANS, DEFAULT_HVAC_RUN_OVERHEAD_FANS = (
     "hvac_run_overhead_fans",

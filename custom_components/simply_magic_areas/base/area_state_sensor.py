@@ -5,7 +5,12 @@ import threading
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 
-from homeassistant.components.binary_sensor import DOMAIN as BINARY_SENSOR_DOMAIN
+from homeassistant.components.binary_sensor import (
+    DOMAIN as BINARY_SENSOR_DOMAIN,
+)
+from homeassistant.components.binary_sensor import (
+    BinarySensorDeviceClass,
+)
 from homeassistant.components.light import DOMAIN as LIGHT_DOMAIN
 from homeassistant.components.sensor import (
     DOMAIN as SENSOR_DOMAIN,
@@ -87,6 +92,7 @@ from ..const import (
     DEFAULT_ON_STATES,
     DEFAULT_PRESENCE_DEVICE_PLATFORMS,
     DEFAULT_PRESENCE_DEVICE_SENSOR_CLASS,
+    DEFAULT_STUCK_MOTION_SENSOR_TIMEOUT,
     DEFAULT_UNOCCUPIED_WHEN_LIGHTS_OFF,
     DEFAULT_UPDATE_INTERVAL,
     INVALID_STATES,
@@ -417,6 +423,76 @@ class AreaStateSensor(MagicEntity, SensorEntity):
             ):
                 return True
         return False
+
+    def _is_pir_motion_sensor(
+        self, sensor_id: str, entity_state: State | None = None
+    ) -> bool:
+        """Return True if the sensor is a PIR motion binary sensor (not mmWave occupancy/presence)."""
+        if not sensor_id.startswith(f"{BINARY_SENSOR_DOMAIN}."):
+            return False
+        state = entity_state or self.hass.states.get(sensor_id)
+        if state is not None:
+            dev_class = state.attributes.get(ATTR_DEVICE_CLASS)
+            if dev_class in (
+                BinarySensorDeviceClass.OCCUPANCY,
+                BinarySensorDeviceClass.PRESENCE,
+                "occupancy",
+                "presence",
+            ):
+                return False
+            if dev_class in (BinarySensorDeviceClass.MOTION, "motion"):
+                return True
+        if isinstance(getattr(self.area, "entities", None), dict):
+            for entity_meta in self.area.entities.get(BINARY_SENSOR_DOMAIN, []):
+                if isinstance(entity_meta, dict) and entity_meta.get(ATTR_ENTITY_ID) == sensor_id:
+                    dev_class = entity_meta.get(ATTR_DEVICE_CLASS)
+                    if dev_class in (
+                        BinarySensorDeviceClass.OCCUPANCY,
+                        BinarySensorDeviceClass.PRESENCE,
+                        "occupancy",
+                        "presence",
+                    ):
+                        return False
+                    if dev_class in (BinarySensorDeviceClass.MOTION, "motion"):
+                        return True
+        sensor_lower = sensor_id.lower()
+        return (
+            "motion" in sensor_lower
+            and "mmwave" not in sensor_lower
+            and "radar" not in sensor_lower
+        )
+
+    def _is_any_area_light_on(self) -> bool:
+        """Return True if any tracked light in this area or its child areas is currently ON."""
+        light_ids = self._get_area_and_child_light_entities()
+        if not self.area.is_meta():
+            area_light_group = self.area.simply_magic_entity_id(
+                LIGHT_DOMAIN, EntityNames.LIGHT
+            )
+            if area_light_group not in light_ids:
+                light_ids.append(area_light_group)
+        for eid in light_ids:
+            st = self.hass.states.get(eid)
+            if st is not None and st.state == STATE_ON:
+                return True
+        return False
+
+    def _is_stuck_pir_motion_sensor(
+        self, sensor_id: str, entity_state: State | None = None
+    ) -> bool:
+        """Return True if a PIR motion sensor has been stuck continuously ON for > 1 hour while all area lights are OFF."""
+        if self.area.is_meta():
+            return False
+        state = entity_state or self.hass.states.get(sensor_id)
+        if state is None or not self._is_pir_motion_sensor(sensor_id, state):
+            return False
+        last_changed = getattr(state, "last_changed", None)
+        if not isinstance(last_changed, datetime):
+            return False
+        age_seconds = (datetime.now(UTC) - last_changed).total_seconds()
+        if age_seconds <= DEFAULT_STUCK_MOTION_SENSOR_TIMEOUT:
+            return False
+        return not self._is_any_area_light_on()
 
     def _load_presence_sensors(self) -> None:
         if self.area.is_meta():
@@ -1144,6 +1220,14 @@ class AreaStateSensor(MagicEntity, SensorEntity):
                 )
 
                 if entity.state in sensor_valid_states:
+                    if self._is_stuck_pir_motion_sensor(sensor, entity):
+                        _LOGGER.info(
+                            "[Area: %s] Ignoring stuck PIR motion sensor %s (stuck ON since %s with lights OFF)",
+                            self.area.slug,
+                            sensor,
+                            getattr(entity, "last_changed", None),
+                        )
+                        continue
                     if enable_mmwave_filter and self._mmwave_filter:
                         is_fan, has_human, has_signals = (
                             self._mmwave_filter.evaluate_radar_signals(

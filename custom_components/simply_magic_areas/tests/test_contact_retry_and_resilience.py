@@ -4532,6 +4532,242 @@ async def test_bedroom_sleep_remains_active_until_house_wakes_up_or_11am_cutoff(
     assert bedrooms_ps._calculate_lighting_profile() == LightingProfile.STANDARD
 
 
+async def test_bedroom_sleep_does_not_flip_off_after_midnight_and_ignores_stuck_pir_motion_sensors(
+    hass: HomeAssistant,
+) -> None:
+    """Verify bedroom sleep mode never flips off between midnight and 7am (00:00-06:59) and stuck Z-Wave PIR motion sensors do not block house sleep or trigger morning wakeup."""
+    from datetime import UTC, datetime, timedelta
+    from unittest.mock import MagicMock
+
+    from homeassistant.components.binary_sensor import (
+        DOMAIN as BINARY_SENSOR_DOMAIN,
+    )
+    from homeassistant.components.binary_sensor import (
+        BinarySensorDeviceClass,
+    )
+    from homeassistant.core import State
+
+    from ..base.area_lighting_profile_sensor import AreaLightingProfileSensor
+    from ..base.area_state_sensor import AreaStateSensor
+    from ..base.magic import MagicArea, MagicMetaArea
+    from ..const import (
+        AREA_TYPE_BEDROOM,
+        AREA_TYPE_INTERIOR,
+        AREA_TYPE_META,
+        CONF_CHILD_AREAS,
+        CONF_ID,
+        CONF_NAME,
+        CONF_TYPE,
+        DATA_AREA_OBJECT,
+        META_AREA_BEDROOMS,
+        META_AREA_INTERIOR,
+        MODULE_DATA,
+    )
+    from ..switch import AreaSleepModeSwitch
+
+    # 1. Setup Pool Room with a Z-Wave PIR motion sensor stuck ON for 8 hours while lights are OFF
+    pool_room = MagicArea.__new__(MagicArea)
+    pool_room.hass = hass
+    pool_room.name = "Pool Room"
+    pool_room.slug = "pool_room"
+    pool_room.id = "pool_room"
+    pool_room.state = AreaState.AREA_STATE_OCCUPIED
+    pool_room.lighting_profile = LightingProfile.STANDARD
+    pool_room.sleep_mode_enabled = False
+    pool_room.system_control_enabled = True
+    pool_room.config = {
+        CONF_NAME: "Pool Room",
+        CONF_ID: "pool_room",
+        CONF_TYPE: AREA_TYPE_INTERIOR,
+    }
+    pool_room.entities = {
+        BINARY_SENSOR_DOMAIN: [
+            {
+                "entity_id": "binary_sensor.z_wave_plus_motion_sensor_motion_detection",
+                "device_class": BinarySensorDeviceClass.MOTION,
+            }
+        ],
+        LIGHT_DOMAIN: [{"entity_id": "light.pool_room_light"}],
+    }
+    pool_room._state_config = {}
+    pool_room.initialized = True
+
+    hass.states.async_set("light.pool_room_light", STATE_OFF)
+    hass.states.async_set(
+        "light.simply_magic_areas_light_pool_room", STATE_OFF
+    )
+
+    stuck_state = State(
+        "binary_sensor.z_wave_plus_motion_sensor_motion_detection",
+        STATE_ON,
+        {"device_class": BinarySensorDeviceClass.MOTION},
+        last_changed=datetime.now(UTC) - timedelta(hours=8),
+    )
+    hass.states._states[
+        "binary_sensor.z_wave_plus_motion_sensor_motion_detection"
+    ] = stuck_state
+
+    pool_state_sensor = AreaStateSensor(pool_room)
+    pool_state_sensor.hass = hass
+    pool_state_sensor.entity_id = "sensor.simply_magic_areas_state_pool_room"
+    pool_state_sensor._sensors = [
+        "binary_sensor.z_wave_plus_motion_sensor_motion_detection"
+    ]
+    pool_room._state_sensor = pool_state_sensor
+
+    # Stuck PIR motion sensor (> 1h with room lights OFF) must be ignored by AreaStateSensor
+    assert pool_state_sensor._get_sensors_state() is False
+
+    # 2. Setup Interior and Bedrooms to test midnight (12:25 AM / 2:26 AM) sleep mode stability
+    interior = MagicMetaArea.__new__(MagicMetaArea)
+    interior.hass = hass
+    interior.name = META_AREA_INTERIOR
+    interior.slug = "interior"
+    interior.id = "interior"
+    interior.state = AreaState.AREA_STATE_OCCUPIED
+    interior.lighting_profile = LightingProfile.STANDARD
+    interior.sleep_mode_enabled = False
+    interior.system_control_enabled = True
+    interior.config = {
+        CONF_NAME: META_AREA_INTERIOR,
+        CONF_ID: "interior",
+        CONF_TYPE: AREA_TYPE_META,
+        CONF_CHILD_AREAS: ["pool_room"],
+    }
+    interior.entities = {}
+    interior._state_config = {}
+    interior.initialized = True
+
+    bedrooms_meta = MagicMetaArea.__new__(MagicMetaArea)
+    bedrooms_meta.hass = hass
+    bedrooms_meta.name = META_AREA_BEDROOMS
+    bedrooms_meta.slug = "bedrooms"
+    bedrooms_meta.id = "bedrooms"
+    bedrooms_meta.state = AreaState.AREA_STATE_OCCUPIED
+    bedrooms_meta.lighting_profile = LightingProfile.STANDARD
+    bedrooms_meta.sleep_mode_enabled = False
+    bedrooms_meta.system_control_enabled = True
+    bedrooms_meta.config = {
+        CONF_NAME: META_AREA_BEDROOMS,
+        CONF_ID: "bedrooms",
+        CONF_TYPE: AREA_TYPE_META,
+        CONF_CHILD_AREAS: ["main_bedroom"],
+    }
+    bedrooms_meta.entities = {}
+    bedrooms_meta._state_config = {}
+    bedrooms_meta.initialized = True
+
+    main_bedroom = MagicArea.__new__(MagicArea)
+    main_bedroom.hass = hass
+    main_bedroom.name = "Main Bedroom"
+    main_bedroom.slug = "main_bedroom"
+    main_bedroom.id = "main_bedroom"
+    main_bedroom.state = AreaState.AREA_STATE_OCCUPIED
+    main_bedroom.lighting_profile = LightingProfile.STANDARD
+    main_bedroom.sleep_mode_enabled = False
+    main_bedroom.system_control_enabled = True
+    main_bedroom.config = {
+        CONF_NAME: "Main Bedroom",
+        CONF_ID: "main_bedroom",
+        CONF_TYPE: AREA_TYPE_BEDROOM,
+    }
+    main_bedroom.entities = {
+        LIGHT_DOMAIN: [{"entity_id": "light.main_bedroom_light"}]
+    }
+    main_bedroom._state_config = {}
+    main_bedroom.initialized = True
+    hass.states.async_set("light.main_bedroom_light", STATE_OFF)
+
+    hass.data[MODULE_DATA] = {
+        "entry_interior": {DATA_AREA_OBJECT: interior},
+        "entry_pool_room": {DATA_AREA_OBJECT: pool_room},
+        "entry_bedrooms": {DATA_AREA_OBJECT: bedrooms_meta},
+        "entry_main_bedroom": {DATA_AREA_OBJECT: main_bedroom},
+    }
+
+    bedrooms_sw = AreaSleepModeSwitch(bedrooms_meta)
+    bedrooms_sw.hass = hass
+    bedrooms_sw.entity_id = "switch.simply_magic_areas_sleep_mode_bedrooms"
+    bedrooms_sw.schedule_update_ha_state = MagicMock(
+        side_effect=lambda s=bedrooms_sw: hass.states.async_set(
+            s.entity_id, STATE_ON if s.is_on else STATE_OFF
+        )
+    )
+    bedrooms_meta._sleep_mode_switch = bedrooms_sw
+    hass.states.async_set(bedrooms_sw.entity_id, STATE_OFF)
+
+    interior_ps = AreaLightingProfileSensor(interior)
+    interior_ps.hass = hass
+    interior_ps.entity_id = "sensor.simply_magic_areas_lighting_profile_interior"
+    interior_ps.schedule_update_ha_state = MagicMock()
+
+    bedrooms_ps = AreaLightingProfileSensor(bedrooms_meta)
+    bedrooms_ps.hass = hass
+    bedrooms_ps.entity_id = "sensor.simply_magic_areas_lighting_profile_bedrooms"
+    bedrooms_ps.schedule_update_ha_state = MagicMock()
+
+    bed_ps = AreaLightingProfileSensor(main_bedroom)
+    bed_ps.hass = hass
+    bed_ps.entity_id = "sensor.simply_magic_areas_lighting_profile_main_bedroom"
+    bed_ps.schedule_update_ha_state = MagicMock()
+
+    # 3. At 2:00 AM (middle of the night, local_hour = 2), even if main house is occupied
+    #    AND bedroom has activity (occupied), _is_after_10pm_nighttime() MUST return True
+    #    and manual or automatic bedroom sleep MUST NEVER flip back off in the middle of the night!
+    hass.states.async_set(
+        "sun.sun", "below_horizon", {"elevation": -45.0, "local_hour": 2}
+    )
+    hass.states.async_set(
+        "sensor.simply_magic_areas_state_interior", AreaState.AREA_STATE_OCCUPIED
+    )
+    hass.states.async_set(
+        "sensor.simply_magic_areas_state_main_bedroom",
+        AreaState.AREA_STATE_OCCUPIED,
+    )
+
+    assert bedrooms_ps._is_after_10pm_nighttime() is True
+    assert bed_ps._is_after_10pm_nighttime() is True
+
+    # User switches bedroom sleep ON at 2:00 AM while moving in the bedroom:
+    bedrooms_ps.set_manual_sleep_mode(True)
+    bed_ps.refresh_profile()
+    assert bedrooms_meta.lighting_profile == LightingProfile.SLEEP
+    assert main_bedroom.lighting_profile == LightingProfile.SLEEP
+    assert hass.states.get(bedrooms_sw.entity_id).state == STATE_ON
+
+    # Periodic profile check and activity in the middle of the night (12:00 AM - 6:59 AM)
+    # must keep the bedroom in SLEEP mode without flipping back to STANDARD!
+    for night_hour in (0, 1, 2, 3, 4, 5, 6):
+        hass.states.async_set(
+            "sun.sun",
+            "below_horizon",
+            {"elevation": -30.0, "local_hour": night_hour},
+        )
+        bedrooms_ps.refresh_profile()
+        bed_ps.refresh_profile()
+        assert bedrooms_meta.lighting_profile == LightingProfile.SLEEP
+        assert main_bedroom.lighting_profile == LightingProfile.SLEEP
+        assert hass.states.get(bedrooms_sw.entity_id).state == STATE_ON
+
+    # 4. Also verify Interior enters automatic night sleep when the only "occupied" room
+    #    has a stuck PIR motion sensor (> 1h) with all lights off, and that at 7:30 AM
+    #    a stuck PIR motion sensor does not falsely count as the main house waking up!
+    assert interior_ps._is_room_or_house_unoccupied() is True
+    assert interior_ps._calculate_lighting_profile() == LightingProfile.SLEEP
+
+    hass.states.async_set(
+        "sun.sun", "above_horizon", {"elevation": 10.0, "local_hour": 8}
+    )
+    interior_ps.refresh_profile()
+    assert interior.lighting_profile == LightingProfile.STANDARD
+    # Because pool_room's only active sensor is the 8-hour stuck PIR motion sensor with lights OFF,
+    # _is_main_house_awake_and_occupied() returns False so bedrooms stay in SLEEP at 8:00 AM!
+    assert bedrooms_ps._is_main_house_awake_and_occupied() is False
+    bedrooms_ps.refresh_profile()
+    assert bedrooms_meta.lighting_profile == LightingProfile.SLEEP
+
+
+
 
 
 

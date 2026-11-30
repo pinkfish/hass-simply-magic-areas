@@ -4766,6 +4766,82 @@ async def test_bedroom_sleep_does_not_flip_off_after_midnight_and_ignores_stuck_
     bedrooms_ps.refresh_profile()
     assert bedrooms_meta.lighting_profile == LightingProfile.SLEEP
 
+    # 5. Also verify immediate exclusion when a PIR motion sensor's sibling battery level is 0.0%
+    #    (or last_seen is > 24h old), AND that the sibling Z-Wave JS
+    #    button.*_idle_home_security_motion_sensor_status* entity is automatically pressed!
+    from homeassistant.components.button import (
+        DOMAIN as BUTTON_DOMAIN,
+    )
+    from homeassistant.components.button import (
+        SERVICE_PRESS,
+    )
+
+    button_press_calls = async_mock_service(hass, BUTTON_DOMAIN, SERVICE_PRESS)
+
+    # Freshly "changed" motion sensor (just restored 10 seconds ago on HA restart),
+    # so age_seconds < 3600s, BUT its sibling battery_level is 0.0% and it has an idle reset button:
+    fresh_restored_motion = State(
+        "binary_sensor.z_wave_plus_motion_sensor_motion_detection",
+        STATE_ON,
+        {"device_class": BinarySensorDeviceClass.MOTION},
+        last_changed=datetime.now(UTC) - timedelta(seconds=10),
+    )
+    hass.states._states[
+        "binary_sensor.z_wave_plus_motion_sensor_motion_detection"
+    ] = fresh_restored_motion
+    hass.states.async_set(
+        "sensor.z_wave_plus_motion_sensor_battery_level",
+        "0.0",
+        {"device_class": "battery", "unit_of_measurement": "%"},
+    )
+    hass.states.async_set(
+        "button.z_wave_plus_motion_sensor_idle_home_security_motion_sensor_status",
+        "unknown",
+    )
+
+    assert (
+        pool_state_sensor._is_sensor_device_battery_dead_or_offline(
+            "binary_sensor.z_wave_plus_motion_sensor_motion_detection",
+            fresh_restored_motion,
+        )
+        is True
+    )
+    assert pool_state_sensor._get_sensors_state() is False
+    await hass.async_block_till_done()
+    assert len(button_press_calls) == 1
+    assert (
+        button_press_calls[-1].data[ATTR_ENTITY_ID]
+        == "button.z_wave_plus_motion_sensor_idle_home_security_motion_sensor_status"
+    )
+
+    # 6. Also verify stale last_seen (> 24h old, e.g. Node 86 last seen 3 months ago while reporting 95% battery)
+    hass.states.async_set(
+        "sensor.z_wave_plus_motion_sensor_battery_level_5",
+        "95.0",
+        {"device_class": "battery", "unit_of_measurement": "%"},
+    )
+    hass.states.async_set(
+        "sensor.z_wave_plus_motion_sensor_last_seen_5",
+        (datetime.now(UTC) - timedelta(days=90)).isoformat(),
+    )
+    stale_node_motion = State(
+        "binary_sensor.z_wave_plus_motion_sensor_motion_detection_5",
+        STATE_ON,
+        {"device_class": BinarySensorDeviceClass.MOTION},
+        last_changed=datetime.now(UTC) - timedelta(seconds=15),
+    )
+    hass.states._states[
+        "binary_sensor.z_wave_plus_motion_sensor_motion_detection_5"
+    ] = stale_node_motion
+    assert (
+        pool_state_sensor._is_sensor_device_battery_dead_or_offline(
+            "binary_sensor.z_wave_plus_motion_sensor_motion_detection_5",
+            stale_node_motion,
+        )
+        is True
+    )
+
+
 
 
 

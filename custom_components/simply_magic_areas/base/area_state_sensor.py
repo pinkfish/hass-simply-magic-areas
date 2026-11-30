@@ -1,8 +1,10 @@
 """Select control for magic areas, tracks the state as an enum."""
 
 import logging
+import re
 import threading
 from collections.abc import Callable
+from contextlib import suppress
 from datetime import UTC, datetime, timedelta
 
 from homeassistant.components.binary_sensor import (
@@ -10,6 +12,12 @@ from homeassistant.components.binary_sensor import (
 )
 from homeassistant.components.binary_sensor import (
     BinarySensorDeviceClass,
+)
+from homeassistant.components.button import (
+    DOMAIN as BUTTON_DOMAIN,
+)
+from homeassistant.components.button import (
+    SERVICE_PRESS,
 )
 from homeassistant.components.light import DOMAIN as LIGHT_DOMAIN
 from homeassistant.components.sensor import (
@@ -29,11 +37,13 @@ from homeassistant.const import (
     STATE_UNKNOWN,
 )
 from homeassistant.core import Event, EventStateChangedData, State, callback
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.event import (
     async_call_later,
     async_track_state_change_event,
     async_track_time_interval,
 )
+from homeassistant.util import dt as dt_util
 
 from ..config.area_state import AreaState, LightingProfile
 from ..config.entity_names import EntityNames
@@ -99,6 +109,7 @@ from ..const import (
     MODULE_DATA,
 )
 from ..ml.mmwave_filter import MMWaveFanFilter
+from ..util import call_service_non_blocking
 from .entities import MagicEntity
 from .magic import ControlType, MagicArea
 
@@ -477,22 +488,183 @@ class AreaStateSensor(MagicEntity, SensorEntity):
                 return True
         return False
 
+    def _get_sibling_entity_ids_for_sensor(self, sensor_id: str) -> list[str]:
+        """Return all sibling entity IDs on the same Home Assistant device or matching prefix/suffix."""
+        siblings: list[str] = []
+        if self.hass is None:
+            return siblings
+
+        with suppress(Exception):
+            ent_reg = er.async_get(self.hass)
+            entry = ent_reg.async_get(sensor_id)
+            if entry is not None and entry.device_id:
+                for dev_entry in er.async_entries_for_device(
+                    ent_reg, entry.device_id, include_disabled_entities=False
+                ):
+                    if dev_entry.entity_id != sensor_id and dev_entry.entity_id not in siblings:
+                        siblings.append(dev_entry.entity_id)
+
+        if isinstance(getattr(self.area, "entities", None), dict):
+            for domain_ents in self.area.entities.values():
+                if not isinstance(domain_ents, list):
+                    continue
+                for ent_meta in domain_ents:
+                    eid = ent_meta.get(ATTR_ENTITY_ID) if isinstance(ent_meta, dict) else None
+                    if eid and eid != sensor_id and eid not in siblings:
+                        siblings.append(eid)
+
+        # Also match common Z-Wave / Zigbee entity naming patterns in hass.states
+        # e.g. binary_sensor.z_wave_plus_motion_sensor_motion_detection_5 ->
+        #      sensor.z_wave_plus_motion_sensor_battery_level_5
+        #      button.z_wave_plus_motion_sensor_idle_home_security_motion_sensor_status_5
+        obj_id = sensor_id.split(".", 1)[-1]
+        m = re.match(
+            r"^(?P<base>.+?)_(?:motion_detection|sensor_state_motion|motion|occupancy|presence)(?P<suffix>_\d+)?$",
+            obj_id,
+        )
+        if m:
+            base = m.group("base")
+            suffix = m.group("suffix") or ""
+            candidate_ids = [
+                f"{SENSOR_DOMAIN}.{base}_battery_level{suffix}",
+                f"{SENSOR_DOMAIN}.{base}_battery{suffix}",
+                f"{BINARY_SENSOR_DOMAIN}.{base}_replace_battery_now{suffix}",
+                f"{BINARY_SENSOR_DOMAIN}.{base}_low_battery_level{suffix}",
+                f"{BINARY_SENSOR_DOMAIN}.{base}_low_battery{suffix}",
+                f"{SENSOR_DOMAIN}.{base}_node_status{suffix}",
+                f"{SENSOR_DOMAIN}.{base}_last_seen{suffix}",
+                f"{BUTTON_DOMAIN}.{base}_idle_home_security_motion_sensor_status{suffix}",
+            ]
+            for cid in candidate_ids:
+                if cid not in siblings and self.hass.states.get(cid) is not None:
+                    siblings.append(cid)
+
+        return siblings
+
+    def _is_sensor_device_battery_dead_or_offline(
+        self, sensor_id: str, entity_state: State | None = None
+    ) -> bool:
+        """Return True if the sensor's parent device has a dead battery (0%), replace_battery_now=on, node_status=dead, or stale last_seen (>24h old while stuck ON)."""
+        if self.hass is None or self.area.is_meta():
+            return False
+        state = entity_state or self.hass.states.get(sensor_id)
+        if state is None:
+            return False
+
+        # 1. Check direct battery attributes on the sensor itself
+        for batt_attr in ("battery_level", "battery"):
+            raw_batt = state.attributes.get(batt_attr)
+            if raw_batt is not None:
+                with suppress(ValueError, TypeError):
+                    if float(raw_batt) <= 0.0:
+                        return True
+
+        siblings = self._get_sibling_entity_ids_for_sensor(sensor_id)
+        now = datetime.now(UTC)
+        sensor_last_changed = getattr(state, "last_changed", None)
+
+        for sib_id in siblings:
+            sib_state = self.hass.states.get(sib_id)
+            if sib_state is None or sib_state.state in INVALID_STATES:
+                continue
+            sib_lower = sib_id.lower()
+            sib_dev_class = sib_state.attributes.get(ATTR_DEVICE_CLASS)
+
+            # Check numeric battery level sensor (0% = depleted battery)
+            if sib_id.startswith(f"{SENSOR_DOMAIN}.") and (
+                sib_dev_class == SensorDeviceClass.BATTERY
+                or "_battery_level" in sib_lower
+                or sib_lower.endswith("_battery")
+            ):
+                with suppress(ValueError, TypeError):
+                    if float(sib_state.state) <= 0.0:
+                        return True
+
+            # Check binary_sensor.*_replace_battery_now
+            if (
+                sib_id.startswith(f"{BINARY_SENSOR_DOMAIN}.")
+                and "replace_battery" in sib_lower
+                and sib_state.state == STATE_ON
+            ):
+                return True
+
+            # Check Z-Wave node_status == dead
+            if (
+                sib_id.startswith(f"{SENSOR_DOMAIN}.")
+                and "node_status" in sib_lower
+                and sib_state.state.lower() == "dead"
+            ):
+                return True
+
+            # Check Z-Wave / device last_seen timestamp: if the device hasn't been seen
+            # for > 24 hours (and last_seen is older than the motion sensor's restored
+            # last_changed timestamp), its ON state is a stale cached state from an offline/dead battery node
+            if sib_id.startswith(f"{SENSOR_DOMAIN}.") and "last_seen" in sib_lower:
+                last_seen_dt = dt_util.parse_datetime(str(sib_state.state))
+                if last_seen_dt is not None:
+                    last_seen_utc = dt_util.as_utc(last_seen_dt)
+                    if (now - last_seen_utc).total_seconds() > 86400 and (
+                        not isinstance(sensor_last_changed, datetime)
+                        or last_seen_utc < (sensor_last_changed - timedelta(minutes=5))
+                    ):
+                        return True
+
+        return False
+
+    def _try_press_zwave_idle_motion_button(self, sensor_id: str) -> None:
+        """If a Z-Wave PIR motion sensor is stuck ON, press its sibling Z-Wave JS idle_home_security_motion_sensor_status button (rate-limited)."""
+        if self.hass is None:
+            return
+        now_ts = datetime.now(UTC).timestamp()
+        last_press_map: dict[str, float] = getattr(
+            self, "_last_zwave_idle_press_ts", {}
+        )
+        if now_ts - last_press_map.get(sensor_id, 0.0) < 300.0:
+            return
+
+        for sib_id in self._get_sibling_entity_ids_for_sensor(sensor_id):
+            if (
+                sib_id.startswith(f"{BUTTON_DOMAIN}.")
+                and "idle_home_security_motion_sensor_status" in sib_id.lower()
+            ):
+                last_press_map[sensor_id] = now_ts
+                self._last_zwave_idle_press_ts = last_press_map
+                _LOGGER.info(
+                    "[Area: %s] Pressing Z-Wave idle motion reset button %s for stuck sensor %s",
+                    self.area.slug,
+                    sib_id,
+                    sensor_id,
+                )
+                call_service_non_blocking(
+                    self.hass,
+                    BUTTON_DOMAIN,
+                    SERVICE_PRESS,
+                    {ATTR_ENTITY_ID: sib_id},
+                )
+                break
+
     def _is_stuck_pir_motion_sensor(
         self, sensor_id: str, entity_state: State | None = None
     ) -> bool:
-        """Return True if a PIR motion sensor has been stuck continuously ON for > 1 hour while all area lights are OFF."""
+        """Return True if a PIR motion sensor has a dead battery/offline node OR has been stuck continuously ON for > 1 hour while all area lights are OFF."""
         if self.area.is_meta():
             return False
         state = entity_state or self.hass.states.get(sensor_id)
         if state is None or not self._is_pir_motion_sensor(sensor_id, state):
             return False
+        if self._is_sensor_device_battery_dead_or_offline(sensor_id, state):
+            self._try_press_zwave_idle_motion_button(sensor_id)
+            return True
         last_changed = getattr(state, "last_changed", None)
         if not isinstance(last_changed, datetime):
             return False
         age_seconds = (datetime.now(UTC) - last_changed).total_seconds()
         if age_seconds <= DEFAULT_STUCK_MOTION_SENSOR_TIMEOUT:
             return False
-        return not self._is_any_area_light_on()
+        if not self._is_any_area_light_on():
+            self._try_press_zwave_idle_motion_button(sensor_id)
+            return True
+        return False
 
     def _load_presence_sensors(self) -> None:
         if self.area.is_meta():

@@ -21,7 +21,10 @@ from homeassistant.helpers.entity_registry import (
     EVENT_ENTITY_REGISTRY_UPDATED,
     EventEntityRegistryUpdatedData,
 )
-from homeassistant.helpers.event import async_track_time_interval
+from homeassistant.helpers.event import (
+    async_call_later,
+    async_track_time_interval,
+)
 
 from .base.magic import MagicArea, MagicMetaArea
 from .const import (
@@ -55,6 +58,7 @@ _LOGGER = logging.getLogger(__name__)
 DATA_PENDING_META_RELOADS = "simply_magic_areas_pending_meta_reloads"
 DATA_META_RELOAD_TASK = "simply_magic_areas_meta_reload_task"
 DATA_HEALTH_AUDIT_UNSUB = "simply_magic_areas_health_audit_unsub"
+DATA_STARTUP_HEALTH_AUDIT_UNSUB = "simply_magic_areas_startup_health_audit_unsub"
 
 SERVICE_AUDIT_HEALTH = "audit_health"
 SERVICE_HEAL_STUCK_SENSORS = "heal_stuck_sensors"
@@ -116,10 +120,18 @@ def _async_register_services(hass: HomeAssistant) -> None:
 
         @callback
         def _periodic_health_audit(_now: datetime | None = None) -> None:
-            audit_all_areas_health(hass, sync_repairs=True)
+            audit_all_areas_health(
+                hass,
+                sync_repairs=True,
+                auto_ping_dead_mains=True,
+                refresh_stuck_rooms=True,
+            )
 
         hass.data[DATA_HEALTH_AUDIT_UNSUB] = async_track_time_interval(
             hass, _periodic_health_audit, timedelta(minutes=30)
+        )
+        hass.data[DATA_STARTUP_HEALTH_AUDIT_UNSUB] = async_call_later(
+            hass, 120, _periodic_health_audit
         )
 
 
@@ -392,6 +404,9 @@ async def async_unload_entry(hass: HomeAssistant, config_entry: ConfigEntry) -> 
         unsub_health = hass.data.pop(DATA_HEALTH_AUDIT_UNSUB, None)
         if callable(unsub_health):
             unsub_health()
+        unsub_startup_health = hass.data.pop(DATA_STARTUP_HEALTH_AUDIT_UNSUB, None)
+        if callable(unsub_startup_health):
+            unsub_startup_health()
         for svc in (
             SERVICE_AUDIT_HEALTH,
             SERVICE_HEAL_STUCK_SENSORS,

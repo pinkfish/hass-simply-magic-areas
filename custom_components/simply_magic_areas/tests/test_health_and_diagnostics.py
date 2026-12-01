@@ -274,3 +274,122 @@ async def test_health_audit_repairs_diagnostics_and_heal_actions(
         iss for (dom, _), iss in issue_reg.issues.items() if dom == DOMAIN
     ]
     assert remaining_repairs == []
+
+
+async def test_meta_area_health_rollup_and_auto_ping_dead_mains_node(
+    hass: HomeAssistant,
+) -> None:
+    """Verify unhealthy devices roll up onto parent Meta-Areas and dead mains-powered Z-Wave nodes are auto-pinged."""
+    from ..base.magic import MagicMetaArea
+    from ..const import AREA_TYPE_META, CONF_CHILD_AREAS, META_AREA_INTERIOR
+
+    zwave_entry = MockConfigEntry(domain="zwave_js", title="Z-Wave JS")
+    zwave_entry.add_to_hass(hass)
+    dev_reg = dr.async_get(hass)
+    ent_reg = er.async_get(hass)
+
+    # Mains-powered Z-Wave switch (no battery_level sensor) marked dead
+    switch_device = dev_reg.async_get_or_create(
+        config_entry_id=zwave_entry.entry_id,
+        identifiers={("zwave_js", "3223375944-42")},
+        name="Dining Room Dimmer",
+        manufacturer="Zooz",
+        model="ZEN72",
+    )
+    ent_reg.async_get_or_create(
+        LIGHT_DOMAIN,
+        "zwave_js",
+        "node_42_light",
+        suggested_object_id="dining_room_dimmer",
+        device_id=switch_device.id,
+    )
+    ent_reg.async_get_or_create(
+        "sensor",
+        "zwave_js",
+        "node_42_status",
+        suggested_object_id="node_42_node_status",
+        device_id=switch_device.id,
+    )
+    ent_reg.async_get_or_create(
+        BUTTON_DOMAIN,
+        "zwave_js",
+        "node_42_ping",
+        suggested_object_id="node_42_ping",
+        device_id=switch_device.id,
+    )
+
+    hass.states.async_set("light.dining_room_dimmer", STATE_UNAVAILABLE)
+    hass.states.async_set("sensor.node_42_node_status", "dead")
+    hass.states.async_set("button.node_42_ping", "unknown")
+
+    dining = MagicArea.__new__(MagicArea)
+    dining.hass = hass
+    dining.name = "Dining Room"
+    dining.slug = "dining_room"
+    dining.id = "dining_room"
+    dining.state = AreaState.AREA_STATE_CLEAR
+    dining.lighting_profile = LightingProfile.STANDARD
+    dining.sleep_mode_enabled = False
+    dining.system_control_enabled = True
+    dining.config = {
+        CONF_NAME: "Dining Room",
+        CONF_ID: "dining_room",
+        CONF_TYPE: AREA_TYPE_INTERIOR,
+    }
+    dining.entities = {LIGHT_DOMAIN: [{"entity_id": "light.dining_room_dimmer"}]}
+    dining._state_config = {}
+    dining.initialized = True
+
+    dining_sensor = AreaStateSensor(dining)
+    dining_sensor.hass = hass
+    dining_sensor._attr_name = "Dining Room State"
+    dining_sensor.entity_id = "sensor.simply_magic_areas_state_dining_room"
+    dining_sensor.schedule_update_ha_state = MagicMock()
+    dining._state_sensor = dining_sensor
+
+    interior = MagicMetaArea.__new__(MagicMetaArea)
+    interior.hass = hass
+    interior.name = META_AREA_INTERIOR
+    interior.slug = "interior"
+    interior.id = "interior"
+    interior.state = AreaState.AREA_STATE_CLEAR
+    interior.lighting_profile = LightingProfile.STANDARD
+    interior.sleep_mode_enabled = False
+    interior.system_control_enabled = True
+    interior.config = {
+        CONF_NAME: META_AREA_INTERIOR,
+        CONF_ID: "interior",
+        CONF_TYPE: AREA_TYPE_META,
+        CONF_CHILD_AREAS: ["dining_room"],
+    }
+    interior.entities = {}
+    interior._state_config = {}
+    interior.initialized = True
+
+    interior_sensor = AreaStateSensor(interior)
+    interior_sensor.hass = hass
+    interior_sensor._attr_name = "Interior State"
+    interior_sensor.entity_id = "sensor.simply_magic_areas_state_interior"
+    interior_sensor.schedule_update_ha_state = MagicMock()
+    interior._state_sensor = interior_sensor
+
+    hass.data[MODULE_DATA] = {
+        "entry_dining": {DATA_AREA_OBJECT: dining},
+        "entry_interior": {DATA_AREA_OBJECT: interior},
+    }
+
+    press_calls = async_mock_service(hass, BUTTON_DOMAIN, SERVICE_PRESS)
+    res = audit_all_areas_health(
+        hass, sync_repairs=True, auto_ping_dead_mains=True, refresh_stuck_rooms=True
+    )
+    await hass.async_block_till_done()
+
+    # 1. Dead mains-powered Node 42 was auto-pinged
+    assert "button.node_42_ping" in res.get("auto_pinged_buttons", [])
+    assert len(press_calls) == 1
+
+    # 2. Parent Interior Meta-Area rolled up Dining Room's unhealthy device
+    rolled = interior_sensor._attr_extra_state_attributes.get(ATTR_UNHEALTHY_DEVICES)
+    assert rolled
+    assert any("[Dining Room]" in item and "Node 42" in item for item in rolled)
+

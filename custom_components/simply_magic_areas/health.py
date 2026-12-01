@@ -40,6 +40,10 @@ from .const import (
     DATA_AREA_OBJECT,
     DOMAIN,
     INVALID_STATES,
+    META_AREA_BEDROOMS,
+    META_AREA_EXTERIOR,
+    META_AREA_GLOBAL,
+    META_AREA_INTERIOR,
     MODULE_DATA,
 )
 from .util import call_service_non_blocking
@@ -385,50 +389,147 @@ def sync_area_repair_issues(
     tracked_map[area.slug] = active_issue_ids
 
 
+def _format_issue_summary(issue: dict[str, Any], include_area: bool = False) -> str:
+    """Format a concise human-readable summary string for an unhealthy device issue."""
+    node_str = (
+        f" (Node {issue['zwave_node_id']})"
+        if issue.get("zwave_node_id") is not None
+        else ""
+    )
+    prefix = f"[{issue['area']}] " if include_area and issue.get("area") else ""
+    return f"{prefix}{issue['device_name']}{node_str}: {issue['reason']}"
+
+
+def _auto_ping_dead_zwave_nodes(
+    hass: HomeAssistant, issues: list[dict[str, Any]]
+) -> list[str]:
+    """Auto-ping dead mains-powered Z-Wave nodes (rate-limited to once per 30 min per button)."""
+    now_ts = datetime.now(UTC).timestamp()
+    ping_ts_map: dict[str, float] = hass.data.setdefault(
+        "simply_magic_areas_dead_node_ping_ts", {}
+    )
+    pinged: list[str] = []
+    for issue in issues:
+        ping_btn = issue.get("ping_button")
+        if (
+            not ping_btn
+            or issue.get("node_status") != "dead"
+            or issue.get("battery_level") is not None
+        ):
+            continue
+        if now_ts - ping_ts_map.get(ping_btn, 0.0) < 1800.0:
+            continue
+        ping_ts_map[ping_btn] = now_ts
+        pinged.append(ping_btn)
+        _LOGGER.info(
+            "Auto-pinging dead mains-powered Z-Wave node via %s (%s)",
+            ping_btn,
+            issue.get("device_name"),
+        )
+        call_service_non_blocking(
+            hass, BUTTON_DOMAIN, SERVICE_PRESS, {ATTR_ENTITY_ID: ping_btn}
+        )
+    return pinged
+
+
 def audit_all_areas_health(
     hass: HomeAssistant,
     area_slug: str | None = None,
     sync_repairs: bool = True,
+    auto_ping_dead_mains: bool = False,
+    refresh_stuck_rooms: bool = False,
 ) -> dict[str, Any]:
-    """Audit all loaded Simply Magic Areas (or a single area_slug) and return a structured health report."""
+    """Audit all loaded Simply Magic Areas (or a single area_slug), roll up unhealthy devices to Meta-Areas, and return a structured health report."""
     report_areas: dict[str, list[dict[str, Any]]] = {}
+    meta_areas: list[MagicArea] = []
     total_issues = 0
+    auto_pinged_buttons: list[str] = []
+
     for entry_data in hass.data.get(MODULE_DATA, {}).values():
         if not isinstance(entry_data, dict):
             continue
         area = entry_data.get(DATA_AREA_OBJECT)
-        if area is None or area.is_meta():
+        if area is None:
+            continue
+        if area.is_meta():
+            meta_areas.append(area)
             continue
         if area_slug and area.slug != area_slug and area.id != area_slug:
             continue
         area_issues = audit_area_health(hass, area)
         state_sensor = getattr(area, "_state_sensor", None)
         if state_sensor is not None:
-            summary_list = [
-                (
-                    f"{i['device_name']}"
-                    f"{' (Node ' + str(i['zwave_node_id']) + ')' if i.get('zwave_node_id') is not None else ''}"
-                    f": {i['reason']}"
-                )
-                for i in area_issues
+            state_sensor._unhealthy_devices = [
+                _format_issue_summary(i, include_area=False) for i in area_issues
             ]
-            state_sensor._unhealthy_devices = summary_list
             if callable(getattr(state_sensor, "_update_attributes", None)):
                 state_sensor._update_attributes()
             if callable(getattr(state_sensor, "_write_or_schedule_ha_state", None)):
                 with suppress(Exception):
                     state_sensor._write_or_schedule_ha_state()
+            if refresh_stuck_rooms and area_issues and callable(
+                getattr(state_sensor, "_trigger_update_state", None)
+            ):
+                state_sensor._trigger_update_state()
         if sync_repairs:
             sync_area_repair_issues(hass, area, area_issues)
+        if auto_ping_dead_mains and area_issues:
+            auto_pinged_buttons.extend(_auto_ping_dead_zwave_nodes(hass, area_issues))
         if area_issues:
             report_areas[area.slug] = area_issues
             total_issues += len(area_issues)
 
-    return {
+    # Roll up child rooms' unhealthy devices onto their parent Meta-Areas (Interior, Bedrooms, Exterior, Global)
+    if not area_slug:
+        for meta in meta_areas:
+            meta_state_sensor = getattr(meta, "_state_sensor", None)
+            if meta_state_sensor is None:
+                continue
+            meta_id_lower = str(getattr(meta, "id", "")).lower()
+            child_slugs = set(meta.get_child_areas()) if hasattr(meta, "get_child_areas") else set()
+            rolled_up: list[str] = []
+            for slug, area_issues in report_areas.items():
+                include_in_meta = (
+                    meta_id_lower == META_AREA_GLOBAL.lower()
+                    or slug in child_slugs
+                )
+                if not include_in_meta and meta_id_lower in (
+                    META_AREA_INTERIOR.lower(),
+                    META_AREA_BEDROOMS.lower(),
+                    META_AREA_EXTERIOR.lower(),
+                ):
+                    for entry_data in hass.data.get(MODULE_DATA, {}).values():
+                        if not isinstance(entry_data, dict):
+                            continue
+                        child_obj = entry_data.get(DATA_AREA_OBJECT)
+                        if child_obj is not None and child_obj.slug == slug:
+                            if meta_id_lower == META_AREA_EXTERIOR.lower():
+                                include_in_meta = child_obj.is_exterior()
+                            elif meta_id_lower == META_AREA_BEDROOMS.lower():
+                                include_in_meta = child_obj.is_bedroom_or_ensuite()
+                            elif meta_id_lower == META_AREA_INTERIOR.lower():
+                                include_in_meta = child_obj.is_main_house_area()
+                            break
+                if include_in_meta:
+                    for issue in area_issues:
+                        summary = _format_issue_summary(issue, include_area=True)
+                        if summary not in rolled_up:
+                            rolled_up.append(summary)
+            meta_state_sensor._unhealthy_devices = rolled_up
+            if callable(getattr(meta_state_sensor, "_update_attributes", None)):
+                meta_state_sensor._update_attributes()
+            if callable(getattr(meta_state_sensor, "_write_or_schedule_ha_state", None)):
+                with suppress(Exception):
+                    meta_state_sensor._write_or_schedule_ha_state()
+
+    result: dict[str, Any] = {
         "total_issues": total_issues,
         "areas_with_issues": len(report_areas),
         "issues_by_area": report_areas,
     }
+    if auto_pinged_buttons:
+        result["auto_pinged_buttons"] = auto_pinged_buttons
+    return result
 
 
 def heal_stuck_sensors_and_dead_nodes(

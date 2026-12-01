@@ -1,10 +1,17 @@
 """Magic Areas component for Home Assistant."""
 
 import logging
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import Event, HomeAssistant, callback
+from homeassistant.core import (
+    Event,
+    HomeAssistant,
+    ServiceCall,
+    ServiceResponse,
+    SupportsResponse,
+    callback,
+)
 from homeassistant.helpers.area_registry import async_get as async_get_ar
 from homeassistant.helpers.device_registry import (
     EVENT_DEVICE_REGISTRY_UPDATED,
@@ -14,6 +21,7 @@ from homeassistant.helpers.entity_registry import (
     EVENT_ENTITY_REGISTRY_UPDATED,
     EventEntityRegistryUpdatedData,
 )
+from homeassistant.helpers.event import async_track_time_interval
 
 from .base.magic import MagicArea, MagicMetaArea
 from .const import (
@@ -36,11 +44,83 @@ from .const import (
     META_AREAS,
     MODULE_DATA,
 )
+from .health import (
+    audit_all_areas_health,
+    heal_stuck_sensors_and_dead_nodes,
+    reset_area_overrides,
+)
 from .util import get_meta_area_object
 
 _LOGGER = logging.getLogger(__name__)
 DATA_PENDING_META_RELOADS = "simply_magic_areas_pending_meta_reloads"
 DATA_META_RELOAD_TASK = "simply_magic_areas_meta_reload_task"
+DATA_HEALTH_AUDIT_UNSUB = "simply_magic_areas_health_audit_unsub"
+
+SERVICE_AUDIT_HEALTH = "audit_health"
+SERVICE_HEAL_STUCK_SENSORS = "heal_stuck_sensors"
+SERVICE_RESET_AREA_OVERRIDES = "reset_area_overrides"
+
+
+def _async_register_services(hass: HomeAssistant) -> None:
+    """Register diagnostic and repair services once for Simply Magic Areas."""
+    if not hass.services.has_service(DOMAIN, SERVICE_AUDIT_HEALTH):
+
+        async def _handle_audit_health(call: ServiceCall) -> ServiceResponse:
+            area_slug = call.data.get("area_slug")
+            return audit_all_areas_health(
+                hass,
+                area_slug=str(area_slug) if area_slug else None,
+                sync_repairs=True,
+            )
+
+        hass.services.async_register(
+            DOMAIN,
+            SERVICE_AUDIT_HEALTH,
+            _handle_audit_health,
+            supports_response=SupportsResponse.OPTIONAL,
+        )
+
+    if not hass.services.has_service(DOMAIN, SERVICE_HEAL_STUCK_SENSORS):
+
+        async def _handle_heal_stuck(call: ServiceCall) -> ServiceResponse:
+            area_slug = call.data.get("area_slug")
+            return heal_stuck_sensors_and_dead_nodes(
+                hass,
+                area_slug=str(area_slug) if area_slug else None,
+            )
+
+        hass.services.async_register(
+            DOMAIN,
+            SERVICE_HEAL_STUCK_SENSORS,
+            _handle_heal_stuck,
+            supports_response=SupportsResponse.OPTIONAL,
+        )
+
+    if not hass.services.has_service(DOMAIN, SERVICE_RESET_AREA_OVERRIDES):
+
+        async def _handle_reset_overrides(call: ServiceCall) -> ServiceResponse:
+            area_slug = call.data.get("area_slug")
+            return reset_area_overrides(
+                hass,
+                area_slug=str(area_slug) if area_slug else None,
+            )
+
+        hass.services.async_register(
+            DOMAIN,
+            SERVICE_RESET_AREA_OVERRIDES,
+            _handle_reset_overrides,
+            supports_response=SupportsResponse.OPTIONAL,
+        )
+
+    if DATA_HEALTH_AUDIT_UNSUB not in hass.data:
+
+        @callback
+        def _periodic_health_audit(_now: datetime | None = None) -> None:
+            audit_all_areas_health(hass, sync_repairs=True)
+
+        hass.data[DATA_HEALTH_AUDIT_UNSUB] = async_track_time_interval(
+            hass, _periodic_health_audit, timedelta(minutes=30)
+        )
 
 
 def _schedule_coalesced_meta_reload(hass: HomeAssistant, meta_entry_id: str) -> None:
@@ -225,6 +305,7 @@ async def async_setup_entry(
                 )
 
     hass.data.setdefault(MODULE_DATA, {})
+    _async_register_services(hass)
 
     area_id = config_entry.data[CONF_ID]
     area_name = config_entry.data[CONF_NAME]
@@ -308,6 +389,16 @@ async def async_unload_entry(hass: HomeAssistant, config_entry: ConfigEntry) -> 
         if old_task is not None and not old_task.done():
             old_task.cancel()
         hass.data.pop(DATA_PENDING_META_RELOADS, None)
+        unsub_health = hass.data.pop(DATA_HEALTH_AUDIT_UNSUB, None)
+        if callable(unsub_health):
+            unsub_health()
+        for svc in (
+            SERVICE_AUDIT_HEALTH,
+            SERVICE_HEAL_STUCK_SENSORS,
+            SERVICE_RESET_AREA_OVERRIDES,
+        ):
+            if hass.services.has_service(DOMAIN, svc):
+                hass.services.async_remove(DOMAIN, svc)
 
     return all_unloaded
 

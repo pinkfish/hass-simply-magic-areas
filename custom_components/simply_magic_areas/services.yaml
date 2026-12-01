@@ -1,0 +1,43 @@
+audit_health:
+  name: Audit Device & Area Health
+  description: >
+    Scan all configured Simply Magic Areas (or a single area) for dead/missing Z-Wave
+    or Zigbee devices, depleted or critically low batteries, unavailable entities, stale
+    last_seen timestamps, and stuck PIR motion sensors, and update Home Assistant Repairs.
+  fields:
+    area_slug:
+      name: Area Slug
+      description: Optional area slug (e.g. pool_room) to audit only a single area.
+      required: false
+      example: pool_room
+      selector:
+        text:
+
+heal_stuck_sensors:
+  name: Heal Stuck Sensors & Ping Dead Z-Wave Nodes
+  description: >
+    Automatically press Z-Wave JS Idle Home Security Motion reset buttons on any stuck
+    motion sensors, ping any dead Z-Wave nodes, and immediately re-evaluate area states
+    and lighting profiles.
+  fields:
+    area_slug:
+      name: Area Slug
+      description: Optional area slug (e.g. dining_room) to heal only a single area.
+      required: false
+      example: dining_room
+      selector:
+        text:
+
+reset_area_overrides:
+  name: Reset Area Manual Overrides
+  description: >
+    Clear manual light/fan overrides and closed-door occupancy latches for a single area
+    (or all areas) and immediately re-evaluate state and lighting profiles.
+  fields:
+    area_slug:
+      name: Area Slug
+      description: Optional area slug (e.g. kitchen) to reset only a single area.
+      required: false
+      example: kitchen
+      selector:
+        text:

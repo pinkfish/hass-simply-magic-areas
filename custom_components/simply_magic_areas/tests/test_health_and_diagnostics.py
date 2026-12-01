@@ -1,0 +1,276 @@
+"""Tests for device health auditing, Home Assistant Repairs, diagnostics, and repair services."""
+
+from datetime import UTC, datetime, timedelta
+from unittest.mock import MagicMock
+
+from homeassistant.components.binary_sensor import (
+    DOMAIN as BINARY_SENSOR_DOMAIN,
+)
+from homeassistant.components.binary_sensor import (
+    BinarySensorDeviceClass,
+)
+from homeassistant.components.button import (
+    DOMAIN as BUTTON_DOMAIN,
+)
+from homeassistant.components.button import (
+    SERVICE_PRESS,
+)
+from homeassistant.components.light import DOMAIN as LIGHT_DOMAIN
+from homeassistant.const import (
+    ATTR_ENTITY_ID,
+    STATE_OFF,
+    STATE_ON,
+    STATE_UNAVAILABLE,
+)
+from homeassistant.core import HomeAssistant, State
+from homeassistant.helpers import (
+    device_registry as dr,
+)
+from homeassistant.helpers import (
+    entity_registry as er,
+)
+from homeassistant.helpers import (
+    issue_registry as ir,
+)
+from pytest_homeassistant_custom_component.common import (
+    MockConfigEntry,
+    async_mock_service,
+)
+
+from ..base.area_lighting_profile_sensor import AreaLightingProfileSensor
+from ..base.area_state_sensor import AreaStateSensor
+from ..base.magic import MagicArea
+from ..config.area_state import AreaState, LightingProfile
+from ..const import (
+    AREA_TYPE_INTERIOR,
+    ATTR_UNHEALTHY_DEVICES,
+    CONF_ID,
+    CONF_NAME,
+    CONF_TYPE,
+    DATA_AREA_OBJECT,
+    DOMAIN,
+    MODULE_DATA,
+)
+from ..diagnostics import async_get_config_entry_diagnostics
+from ..health import (
+    ISSUE_DEAD_OR_OFFLINE_DEVICE,
+    ISSUE_LOW_OR_DEAD_BATTERY,
+    audit_all_areas_health,
+    heal_stuck_sensors_and_dead_nodes,
+    reset_area_overrides,
+)
+
+
+async def test_health_audit_repairs_diagnostics_and_heal_actions(
+    hass: HomeAssistant,
+) -> None:
+    """Verify health audit detects dead Z-Wave battery/offline nodes, creates & clears HA Repairs, exports diagnostics, and heals/resets areas."""
+    now = datetime.now(UTC)
+
+    # Register a Z-Wave JS device (Node 88) in DeviceRegistry + EntityRegistry
+    zwave_entry = MockConfigEntry(domain="zwave_js", title="Z-Wave JS")
+    zwave_entry.add_to_hass(hass)
+    dev_reg = dr.async_get(hass)
+    ent_reg = er.async_get(hass)
+
+    zwave_device = dev_reg.async_get_or_create(
+        config_entry_id=zwave_entry.entry_id,
+        identifiers={("zwave_js", "3223375944-88")},
+        name="Pool Room by Door",
+        manufacturer="HomeSeer Technologies",
+        model="HS-MS100+",
+    )
+    ent_reg.async_get_or_create(
+        BINARY_SENSOR_DOMAIN,
+        "zwave_js",
+        "node_88_motion",
+        suggested_object_id="z_wave_plus_motion_sensor_motion_detection",
+        device_id=zwave_device.id,
+    )
+    ent_reg.async_get_or_create(
+        "sensor",
+        "zwave_js",
+        "node_88_battery",
+        suggested_object_id="z_wave_plus_motion_sensor_battery_level",
+        device_id=zwave_device.id,
+    )
+    ent_reg.async_get_or_create(
+        "sensor",
+        "zwave_js",
+        "node_88_node_status",
+        suggested_object_id="node_88_node_status",
+        device_id=zwave_device.id,
+    )
+    ent_reg.async_get_or_create(
+        "sensor",
+        "zwave_js",
+        "node_88_last_seen",
+        suggested_object_id="node_88_last_seen",
+        device_id=zwave_device.id,
+    )
+    ent_reg.async_get_or_create(
+        BUTTON_DOMAIN,
+        "zwave_js",
+        "node_88_ping",
+        suggested_object_id="node_88_ping",
+        device_id=zwave_device.id,
+    )
+    ent_reg.async_get_or_create(
+        BUTTON_DOMAIN,
+        "zwave_js",
+        "node_88_idle",
+        suggested_object_id="z_wave_plus_motion_sensor_idle_home_security_motion_sensor_status",
+        device_id=zwave_device.id,
+    )
+
+    # Set dead battery (0%), dead node_status, and 4-day old last_seen
+    hass.states._states[
+        "binary_sensor.z_wave_plus_motion_sensor_motion_detection"
+    ] = State(
+        "binary_sensor.z_wave_plus_motion_sensor_motion_detection",
+        STATE_ON,
+        {"device_class": BinarySensorDeviceClass.MOTION},
+        last_changed=now - timedelta(hours=2),
+    )
+    hass.states.async_set(
+        "sensor.z_wave_plus_motion_sensor_battery_level",
+        "0.0",
+        {"device_class": "battery", "unit_of_measurement": "%"},
+    )
+    hass.states.async_set("sensor.node_88_node_status", "dead")
+    hass.states.async_set(
+        "sensor.node_88_last_seen",
+        (now - timedelta(days=4)).isoformat(),
+    )
+    hass.states.async_set("button.node_88_ping", "unknown")
+    hass.states.async_set(
+        "button.z_wave_plus_motion_sensor_idle_home_security_motion_sensor_status",
+        "unknown",
+    )
+    hass.states._states["light.pool_room_light"] = State(
+        "light.pool_room_light",
+        STATE_UNAVAILABLE,
+        {},
+        last_changed=now - timedelta(hours=3),
+    )
+
+    area_entry = MockConfigEntry(
+        domain=DOMAIN,
+        title="Pool Room",
+        data={CONF_ID: "pool_room", CONF_NAME: "Pool Room", CONF_TYPE: AREA_TYPE_INTERIOR},
+    )
+    area_entry.add_to_hass(hass)
+
+    pool_room = MagicArea.__new__(MagicArea)
+    pool_room.hass = hass
+    pool_room.name = "Pool Room"
+    pool_room.slug = "pool_room"
+    pool_room.id = "pool_room"
+    pool_room.state = AreaState.AREA_STATE_CLEAR
+    pool_room.lighting_profile = LightingProfile.STANDARD
+    pool_room.sleep_mode_enabled = False
+    pool_room.system_control_enabled = True
+    pool_room.config = {
+        CONF_NAME: "Pool Room",
+        CONF_ID: "pool_room",
+        CONF_TYPE: AREA_TYPE_INTERIOR,
+    }
+    pool_room.entities = {
+        BINARY_SENSOR_DOMAIN: [
+            {
+                "entity_id": "binary_sensor.z_wave_plus_motion_sensor_motion_detection",
+                "device_class": BinarySensorDeviceClass.MOTION,
+            }
+        ],
+        LIGHT_DOMAIN: [{"entity_id": "light.pool_room_light"}],
+    }
+    pool_room._state_config = {}
+    pool_room.initialized = True
+
+    state_sensor = AreaStateSensor(pool_room)
+    state_sensor.hass = hass
+    state_sensor._attr_name = "Pool Room State"
+    state_sensor.entity_id = "sensor.simply_magic_areas_state_pool_room"
+    state_sensor.schedule_update_ha_state = MagicMock()
+    state_sensor._sensors = [
+        "binary_sensor.z_wave_plus_motion_sensor_motion_detection"
+    ]
+    pool_room._state_sensor = state_sensor
+
+    profile_sensor = AreaLightingProfileSensor(pool_room)
+    profile_sensor.hass = hass
+    profile_sensor.entity_id = "sensor.simply_magic_areas_lighting_profile_pool_room"
+    profile_sensor.schedule_update_ha_state = MagicMock()
+
+    mock_lg = MagicMock()
+    mock_lg._manual_control = True
+    mock_lg._manual_brightness_override = True
+    mock_lg._attr_extra_state_attributes = {"manual_control": True}
+    pool_room._light_group = mock_lg
+
+    hass.data[MODULE_DATA] = {
+        area_entry.entry_id: {DATA_AREA_OBJECT: pool_room},
+    }
+
+    # 1. Run health audit -> detects Z-Wave Node 88 dead battery + dead node + unavailable light
+    report = audit_all_areas_health(hass, sync_repairs=True)
+    assert report["areas_with_issues"] == 1
+    pool_issues = report["issues_by_area"]["pool_room"]
+    issue_types = {i["issue_type"] for i in pool_issues}
+    assert ISSUE_LOW_OR_DEAD_BATTERY in issue_types
+    assert ISSUE_DEAD_OR_OFFLINE_DEVICE in issue_types
+    node_88_issues = [i for i in pool_issues if i.get("zwave_node_id") == 88]
+    assert len(node_88_issues) >= 1
+    assert state_sensor._attr_extra_state_attributes.get(ATTR_UNHEALTHY_DEVICES)
+
+    # Verify Home Assistant Repairs issues were created in issue_registry
+    issue_reg = ir.async_get(hass)
+    sma_repairs = [
+        iss for (dom, _), iss in issue_reg.issues.items() if dom == DOMAIN
+    ]
+    assert len(sma_repairs) >= 2
+
+    # 2. Verify diagnostics.py returns full structured JSON snapshot
+    diag = await async_get_config_entry_diagnostics(hass, area_entry)
+    assert diag["area"]["slug"] == "pool_room"
+    assert len(diag["health_issues"]) >= 2
+    assert "lighting_profile_sensor" in diag
+    assert "state_sensor" in diag
+
+    # 3. Verify heal_stuck_sensors_and_dead_nodes presses ping button for dead Node 88
+    press_calls = async_mock_service(hass, BUTTON_DOMAIN, SERVICE_PRESS)
+    heal_res = heal_stuck_sensors_and_dead_nodes(hass, area_slug="pool_room")
+    await hass.async_block_till_done()
+    assert "button.node_88_ping" in heal_res["pressed_ping_buttons"]
+    assert any(
+        c.data[ATTR_ENTITY_ID] == "button.node_88_ping" for c in press_calls
+    )
+
+    # 4. Verify reset_area_overrides clears manual_control & manual_brightness_override
+    reset_res = reset_area_overrides(hass, area_slug="pool_room")
+    assert reset_res["reset_areas"] == ["pool_room"]
+    assert mock_lg._manual_control is False
+    assert mock_lg._manual_brightness_override is False
+
+    # 5. Once battery is replaced and devices recover, re-auditing clears all Repairs issues!
+    hass.states.async_set(
+        "sensor.z_wave_plus_motion_sensor_battery_level",
+        "100.0",
+        {"device_class": "battery", "unit_of_measurement": "%"},
+    )
+    hass.states.async_set("sensor.node_88_node_status", "asleep")
+    hass.states.async_set("sensor.node_88_last_seen", now.isoformat())
+    hass.states.async_set(
+        "binary_sensor.z_wave_plus_motion_sensor_motion_detection",
+        STATE_OFF,
+        {"device_class": BinarySensorDeviceClass.MOTION},
+    )
+    hass.states.async_set("light.pool_room_light", STATE_OFF)
+    state_sensor._ignored_stuck_sensors = []
+
+    clean_report = audit_all_areas_health(hass, sync_repairs=True)
+    assert clean_report["total_issues"] == 0
+    remaining_repairs = [
+        iss for (dom, _), iss in issue_reg.issues.items() if dom == DOMAIN
+    ]
+    assert remaining_repairs == []

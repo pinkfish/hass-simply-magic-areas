@@ -67,7 +67,9 @@ from ..const import (
     ATTR_PRESENCE_SENSORS,
     ATTR_RADAR_FAN_OVERRIDE_SENSORS,
     ATTR_STATE,
+    ATTR_STATE_REASON,
     ATTR_TYPE,
+    ATTR_UNHEALTHY_DEVICES,
     ATTR_WASP_IN_BOX_ACTIVE,
     CONF_CHILD_AREAS,
     CONF_CLEAR_TIMEOUT,
@@ -159,6 +161,7 @@ class AreaStateSensor(MagicEntity, SensorEntity):
         self._contact_triggered: bool = False
         self._filtered_fan_sensors: list[str] = []
         self._ignored_stuck_sensors: list[str] = []
+        self._last_state_reason: str | None = None
         self._wasp_in_box_latched: bool = False
         self._wasp_in_box_since: datetime | None = None
         self._mmwave_filter: MMWaveFanFilter = MMWaveFanFilter(area.hass, area)
@@ -1045,6 +1048,16 @@ class AreaStateSensor(MagicEntity, SensorEntity):
             self._attr_extra_state_attributes[ATTR_WASP_IN_BOX_ACTIVE] = True
         else:
             self._attr_extra_state_attributes.pop(ATTR_WASP_IN_BOX_ACTIVE, None)
+        state_reason = getattr(self, "_last_state_reason", None)
+        if state_reason:
+            self._attr_extra_state_attributes[ATTR_STATE_REASON] = state_reason
+        else:
+            self._attr_extra_state_attributes.pop(ATTR_STATE_REASON, None)
+        unhealthy = getattr(self, "_unhealthy_devices", None)
+        if unhealthy:
+            self._attr_extra_state_attributes[ATTR_UNHEALTHY_DEVICES] = unhealthy
+        else:
+            self._attr_extra_state_attributes.pop(ATTR_UNHEALTHY_DEVICES, None)
 
         if self.area.is_meta():
             self._attr_extra_state_attributes[ATTR_ACTIVE_AREAS] = (
@@ -1059,6 +1072,7 @@ class AreaStateSensor(MagicEntity, SensorEntity):
         if not self.area.is_control_enabled(ControlType.System):
             self._contact_triggered = False
             self._sensor_changed_in_extended = False
+            self._last_state_reason = "system_control_off"
             self._remove_clear_timeout()
             self._remove_extended_timeout()
             return AreaState.AREA_STATE_MANUAL
@@ -1067,6 +1081,7 @@ class AreaStateSensor(MagicEntity, SensorEntity):
         if self._is_lights_off_unoccupied_enabled() and self._are_all_area_lights_off():
             self._contact_triggered = False
             self._sensor_changed_in_extended = False
+            self._last_state_reason = "all_bedroom_lights_off"
             self._remove_clear_timeout()
             self._remove_extended_timeout()
             if self.area.is_meta():
@@ -1098,6 +1113,11 @@ class AreaStateSensor(MagicEntity, SensorEntity):
             # If a contact sensor edge-triggered or a sensor changed in extended mode,
             # transition to occupied and schedule the clear_timeout countdown
             if self._contact_triggered or self._sensor_changed_in_extended:
+                self._last_state_reason = (
+                    "contact_or_switch_pulse"
+                    if self._contact_triggered
+                    else "sensor_changed_in_extended"
+                )
                 self._contact_triggered = False
                 self._sensor_changed_in_extended = False
                 self._remove_extended_timeout()
@@ -1106,6 +1126,11 @@ class AreaStateSensor(MagicEntity, SensorEntity):
                 return AreaState.AREA_STATE_OCCUPIED
             # If the area was already clear, non-occupied sensor state keeps it clear
             elif self.area.state == AreaState.AREA_STATE_CLEAR:
+                self._last_state_reason = (
+                    "sensors_clear_or_ignored"
+                    if self._ignored_stuck_sensors
+                    else None
+                )
                 self._remove_clear_timeout()
                 self._remove_extended_timeout()
                 return AreaState.AREA_STATE_CLEAR
@@ -1113,17 +1138,22 @@ class AreaStateSensor(MagicEntity, SensorEntity):
             # If the area was in extended mode, check if extended timeout has elapsed
             elif self.area.state == AreaState.AREA_STATE_EXTENDED:
                 if seconds_since_last_change >= extended_timeout:
+                    self._last_state_reason = "extended_timeout_expired"
                     self._remove_extended_timeout()
                     return AreaState.AREA_STATE_CLEAR
                 if not self._is_on_extended_timeout():
                     remaining = extended_timeout - seconds_since_last_change
                     if remaining > 0:
                         self._set_extended_timeout(remaining)
+                self._last_state_reason = (
+                    f"extended_timeout_remaining:{max(0, extended_timeout - seconds_since_last_change)}s"
+                )
                 return AreaState.AREA_STATE_EXTENDED
 
             # If area was previously occupied: start or continue clear_timeout countdown
             if seconds_since_last_change < clear_timeout:
                 remaining = clear_timeout - seconds_since_last_change
+                self._last_state_reason = f"clear_timeout_remaining:{remaining}s"
                 target_ts = self._attr_extra_state_attributes.get(ATTR_CLEAR_TIMEOUT_TS)
                 now_ts = datetime.now(UTC).timestamp()
                 if not self._is_on_clear_timeout() or (
@@ -1133,6 +1163,7 @@ class AreaStateSensor(MagicEntity, SensorEntity):
                     self._set_clear_timeout(remaining)
             if seconds_since_last_change >= clear_timeout:
                 if seconds_since_last_change >= extended_timeout:
+                    self._last_state_reason = "extended_timeout_expired"
                     self._remove_extended_timeout()
                     return AreaState.AREA_STATE_CLEAR
                 _LOGGER.debug("%s: Clearing the imput, state extended", self.area.slug)  # type: ignore
@@ -1144,12 +1175,22 @@ class AreaStateSensor(MagicEntity, SensorEntity):
                     self._set_extended_timeout(
                         extended_timeout - seconds_since_last_change
                     )
+                self._last_state_reason = (
+                    f"extended_timeout_remaining:{max(0, extended_timeout - seconds_since_last_change)}s"
+                )
                 return AreaState.AREA_STATE_EXTENDED
         else:
             self._contact_triggered = False
             self._sensor_changed_in_extended = False
             self._remove_clear_timeout()
             self._remove_extended_timeout()
+            active = self._attr_extra_state_attributes.get("active_sensors") or []
+            if self._wasp_in_box_latched:
+                self._last_state_reason = "wasp_in_box_door_closed"
+            elif active:
+                self._last_state_reason = f"active_sensors:{','.join(str(s) for s in active[:3])}"
+            else:
+                self._last_state_reason = "occupied"
 
         # Pure occupancy state
         return AreaState.AREA_STATE_OCCUPIED

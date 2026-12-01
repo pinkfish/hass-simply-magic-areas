@@ -28,6 +28,7 @@ from ..const import (
     ATTR_DARK_LUX_FLOOR,
     ATTR_HISTORICAL_DAYLIGHT_LUX,
     ATTR_IS_WINDOWLESS,
+    ATTR_PROFILE_REASON,
     CONF_AUTO_NIGHT_SLEEP,
     CONF_AUTO_SLEEP_AFTER_HOUR,
     CONF_AUTO_SLEEP_END_HOUR,
@@ -106,6 +107,7 @@ class AreaLightingProfileSensor(MagicEntity, SensorEntity):
         self._bedroom_light_was_on: bool = False
         self._bedroom_light_turned_on_then_off: bool = False
         self._morning_wakeup_disabled_sleep: bool = False
+        self._last_profile_reason: str = "standard_default"
 
     async def async_added_to_hass(self) -> None:
         """Call when entity about to be added to hass."""
@@ -581,6 +583,9 @@ class AreaLightingProfileSensor(MagicEntity, SensorEntity):
         }
         if self._daily_daylight_peaks:
             attrs[ATTR_DAILY_DAYLIGHT_PEAKS] = dict(self._daily_daylight_peaks)
+        profile_reason = getattr(self, "_last_profile_reason", None)
+        if profile_reason and profile_reason != "standard_default":
+            attrs[ATTR_PROFILE_REASON] = profile_reason
         self._attr_extra_state_attributes = attrs
 
     def _write_or_schedule_ha_state(self) -> None:
@@ -1566,6 +1571,7 @@ class AreaLightingProfileSensor(MagicEntity, SensorEntity):
                 accented_conf.entity_state_on if accented_conf else STATE_ON
             )
             if entity_state and entity_state.state.lower() == check_state.lower():
+                self._last_profile_reason = f"accented_entity:{accented_entity}"
                 return LightingProfile.ACCENTED
 
         # 2. Sleep Profile
@@ -1616,6 +1622,7 @@ class AreaLightingProfileSensor(MagicEntity, SensorEntity):
             if is_nighttime:
                 self._was_nighttime_when_sleep_active = True
                 self._manual_sleep_set_during_daytime = False
+            self._last_profile_reason = "manual_sleep_switch"
             return LightingProfile.SLEEP
 
         sleep_conf = self.area.all_state_configs().get(AreaState.AREA_STATE_SLEEP)
@@ -1647,6 +1654,7 @@ class AreaLightingProfileSensor(MagicEntity, SensorEntity):
             entity_state = self.hass.states.get(sleep_entity)
             check_state = sleep_conf.entity_state_on if sleep_conf else STATE_ON
             if entity_state and entity_state.state.lower() == check_state.lower():
+                self._last_profile_reason = f"sleep_entity:{sleep_entity}"
                 return LightingProfile.SLEEP
 
         # Reference area sleep check (e.g. Master Bedroom sleep applies to Ensuite)
@@ -1709,6 +1717,7 @@ class AreaLightingProfileSensor(MagicEntity, SensorEntity):
                     with suppress(Exception):
                         parent_sensor.refresh_profile()
                 if getattr(parent, "lighting_profile", None) == LightingProfile.SLEEP:
+                    self._last_profile_reason = f"inherited_parent_sleep:{parent.slug}"
                     return LightingProfile.SLEEP
                 parent_profile_sensor = self.area.simply_magic_entity_id(
                     SENSOR_DOMAIN,
@@ -1721,6 +1730,7 @@ class AreaLightingProfileSensor(MagicEntity, SensorEntity):
                     and state_obj.state == LightingProfile.SLEEP
                     and (parent_sensor is None or getattr(parent, "lighting_profile", None) == LightingProfile.SLEEP)
                 ):
+                    self._last_profile_reason = f"inherited_parent_sleep:{parent.slug}"
                     return LightingProfile.SLEEP
             if self.area.is_exterior():
                 for meta_slug in (
@@ -1767,6 +1777,11 @@ class AreaLightingProfileSensor(MagicEntity, SensorEntity):
                         sleep_switch, "set_synced_state"
                     ):
                         sleep_switch.set_synced_state(True)
+                    self._last_profile_reason = (
+                        "auto_bedroom_night_sleep"
+                        if self._is_bedroom_area()
+                        else "auto_house_night_sleep"
+                    )
                     return LightingProfile.SLEEP
         else:
             self._morning_wakeup_disabled_sleep = False
@@ -1776,9 +1791,11 @@ class AreaLightingProfileSensor(MagicEntity, SensorEntity):
 
         # 3. Bright Profile
         if self._is_bright_condition_met():
+            self._last_profile_reason = "bright_condition_met"
             return LightingProfile.BRIGHT
 
         # 4. Standard Profile
+        self._last_profile_reason = "standard_default"
         return LightingProfile.STANDARD
 
     def _get_bright_lux_threshold(self) -> int:

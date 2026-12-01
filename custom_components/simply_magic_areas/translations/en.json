@@ -212,5 +212,19 @@
         "name": "{area_name} Exterior Override Until Sleep (Simply Magic Areas)"
       }
     }
+  },
+  "issues": {
+    "device_offline_or_dead": {
+      "title": "Offline or Missing Device in {area}: {device}",
+      "description": "Simply Magic Areas detected an offline or missing device in **{area}**.\n\n- **Device:** {device}\n- **Entity:** `{entity_id}`\n- **Details:** {reason}\n- **Recommended fix:** {recommended_action}"
+    },
+    "device_low_or_dead_battery": {
+      "title": "Dead or Low Battery in {area}: {device}",
+      "description": "A battery-powered sensor in **{area}** has a depleted or critically low battery and may stop reporting occupancy accurately.\n\n- **Device:** {device}\n- **Entity:** `{entity_id}`\n- **Details:** {reason}\n- **Recommended fix:** {recommended_action}"
+    },
+    "device_stuck_motion_sensor": {
+      "title": "Stuck Motion Sensor in {area}: {device}",
+      "description": "A motion sensor in **{area}** has been stuck `on` and is currently being ignored by Simply Magic Areas so it does not trap the room or house in `occupied`.\n\n- **Device:** {device}\n- **Entity:** `{entity_id}`\n- **Details:** {reason}\n- **Recommended fix:** {recommended_action}"
+    }
   }
 }

@@ -4893,6 +4893,86 @@ async def test_bedroom_sleep_does_not_flip_off_after_midnight_and_ignores_stuck_
     assert pool_state_sensor._get_sensors_state() is True
 
 
+async def test_area_state_sensor_registers_listeners_during_ha_startup_when_not_yet_running(
+    hass: HomeAssistant,
+) -> None:
+    """Verify AreaStateSensor registers presence listeners even when hass.state is CoreState.starting (hass.is_running == False)."""
+    from unittest.mock import MagicMock
+
+    from homeassistant.components.binary_sensor import (
+        DOMAIN as BINARY_SENSOR_DOMAIN,
+    )
+    from homeassistant.components.binary_sensor import (
+        BinarySensorDeviceClass,
+    )
+    from homeassistant.core import CoreState
+
+    from ..base.area_state_sensor import AreaStateSensor
+    from ..base.magic import MagicArea
+    from ..const import AREA_TYPE_INTERIOR, CONF_ID, CONF_NAME, CONF_TYPE
+
+    kitchen = MagicArea.__new__(MagicArea)
+    kitchen.hass = hass
+    kitchen.name = "Kitchen"
+    kitchen.slug = "kitchen"
+    kitchen.id = "kitchen"
+    kitchen.state = AreaState.AREA_STATE_CLEAR
+    kitchen.lighting_profile = LightingProfile.STANDARD
+    kitchen.sleep_mode_enabled = False
+    kitchen.system_control_enabled = True
+    kitchen.config = {
+        CONF_NAME: "Kitchen",
+        CONF_ID: "kitchen",
+        CONF_TYPE: AREA_TYPE_INTERIOR,
+    }
+    kitchen.entities = {
+        BINARY_SENSOR_DOMAIN: [
+            {
+                "entity_id": "binary_sensor.kitchen_mmwave_presence",
+                "device_class": BinarySensorDeviceClass.OCCUPANCY,
+            }
+        ]
+    }
+    kitchen._state_config = {}
+    kitchen.initialized = True
+
+    hass.states.async_set(
+        "binary_sensor.kitchen_mmwave_presence",
+        STATE_OFF,
+        {"device_class": BinarySensorDeviceClass.OCCUPANCY},
+    )
+
+    state_sensor = AreaStateSensor(kitchen)
+    state_sensor.hass = hass
+    state_sensor._attr_name = "Kitchen State"
+    state_sensor.entity_id = "sensor.simply_magic_areas_state_kitchen"
+    state_sensor.schedule_update_ha_state = MagicMock()
+    state_sensor._sensors = ["binary_sensor.kitchen_mmwave_presence"]
+
+    prev_core_state = hass.state
+    try:
+        # Simulate Home Assistant bootstrap phase where hass.is_running is False
+        hass.state = CoreState.not_running
+        assert hass.is_running is False
+        await state_sensor._setup_listeners()
+    finally:
+        hass.state = prev_core_state
+
+    # Now motion/presence turns ON -> listener MUST fire and transition Kitchen to OCCUPIED!
+    hass.states.async_set(
+        "binary_sensor.kitchen_mmwave_presence",
+        STATE_ON,
+        {"device_class": BinarySensorDeviceClass.OCCUPANCY},
+    )
+    await hass.async_block_till_done()
+    assert kitchen.state == AreaState.AREA_STATE_OCCUPIED
+
+    # Clean up registered listeners/timers
+    for unsub in state_sensor._on_remove:
+        unsub()
+    state_sensor._cleanup_timers()
+
+
 async def test_multi_sensor_disagreement_human_switch_pulse_media_player_and_wasp_in_box(
     hass: HomeAssistant,
 ) -> None:

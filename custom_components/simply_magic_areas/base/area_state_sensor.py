@@ -259,9 +259,6 @@ class AreaStateSensor(MagicEntity, SensorEntity):
 
     async def _setup_listeners(self) -> None:
         _LOGGER.debug("%s: Called '_setup_listeners'", self.name)  # type: ignore
-        if not self.hass.is_running:
-            _LOGGER.debug("%s: Cancelled '_setup_listeners'", self.name)  # type: ignore
-            return
 
         # Track presence sensor
         self.async_on_remove(
@@ -277,11 +274,11 @@ class AreaStateSensor(MagicEntity, SensorEntity):
             )
         )
 
-        # Track humidity trend sensor
+        # Track humidity trend sensor (register unconditionally even if not yet created during startup)
         humidity_trend = self.area.simply_magic_entity_id(
             SENSOR_DOMAIN, EntityNames.HUMIDITY_STATISTICS
         )
-        if self.hass.states.get(humidity_trend) is not None:
+        if humidity_trend:
             self.async_on_remove(
                 async_track_state_change_event(
                     self.hass, [humidity_trend], self._humidity_sensor_change

@@ -53,6 +53,7 @@ from ..const import (
     ATTR_ACTIVE_AREAS,
     ATTR_ACTIVE_SENSORS,
     ATTR_AREAS,
+    ATTR_CAMERAS,
     ATTR_CLEAR_TIMEOUT,
     ATTR_CLEAR_TIMEOUT_TS,
     ATTR_EXTENDED_TIMEOUT,
@@ -1042,6 +1043,15 @@ class AreaStateSensor(MagicEntity, SensorEntity):
             self._attr_extra_state_attributes[ATTR_UNHEALTHY_DEVICES] = unhealthy
         else:
             self._attr_extra_state_attributes.pop(ATTR_UNHEALTHY_DEVICES, None)
+        cameras = (
+            self.area.get_camera_entities()
+            if hasattr(self.area, "get_camera_entities")
+            else []
+        )
+        if cameras:
+            self._attr_extra_state_attributes[ATTR_CAMERAS] = cameras
+        else:
+            self._attr_extra_state_attributes.pop(ATTR_CAMERAS, None)
 
         if self.area.is_meta():
             self._attr_extra_state_attributes[ATTR_ACTIVE_AREAS] = (

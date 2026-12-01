@@ -1547,6 +1547,86 @@ class MagicArea(object):  # noqa: UP004
         """Return the child areas for the magic area, always empty for non-meta area."""
         return []
 
+    def get_camera_entities(self) -> list[str]:
+        """Return camera entity IDs for this area, including assigned Nest/IP cameras and auto-matched online BlueIris cameras."""
+        cameras: list[str] = []
+        for ent in self.entities.get("camera", []):
+            eid = ent.get(ATTR_ENTITY_ID) if isinstance(ent, dict) else None
+            if eid and eid not in cameras:
+                cameras.append(eid)
+
+        if self.hass is None:
+            return cameras
+
+        # Also auto-match online BlueIris / unassigned cameras by area slug/name/aliases
+        area_keys = {
+            slugify(str(val))
+            for val in (getattr(self, "id", ""), getattr(self, "slug", ""), getattr(self, "name", ""))
+            if val
+        }
+        normalized_area = " ".join(area_keys)
+
+        all_cam_states = [
+            st
+            for st in self.hass.states.async_all("camera")
+            if st.state not in (STATE_UNAVAILABLE, STATE_UNKNOWN)
+            and st.attributes.get("Is Online") is not False
+            and st.attributes.get("Issue") is not True
+        ]
+        if not all_cam_states:
+            return cameras
+
+        # Exterior / Global meta-areas -> match BlueIris "+All cameras" group
+        if META_AREA_EXTERIOR.lower() in area_keys or META_AREA_GLOBAL.lower() in area_keys:
+            for st in all_cam_states:
+                bi_id = str(st.attributes.get("id", "")).lower()
+                eid_lower = st.entity_id.lower()
+                if (
+                    bi_id == "index"
+                    or ("all_cameras" in eid_lower and "cycle" not in eid_lower)
+                ) and st.entity_id not in cameras:
+                    cameras.append(st.entity_id)
+            return cameras
+
+        # Only auto-match BlueIris cameras when not already assigned
+        keywords: list[str] = []
+        for k in area_keys:
+            keywords.append(k)
+            if k.startswith("outside_"):
+                keywords.append(k.removeprefix("outside_"))
+        if any(tok in normalized_area for tok in ("back_patio", "backyard", "patio")):
+            keywords.extend(["backdoor", "bdoor", "back", "path"])
+        if any(tok in normalized_area for tok in ("front_yard", "driveway")):
+            keywords.extend(["driveway", "drive", "entry", "front"])
+        if "porch" in normalized_area:
+            keywords.extend(["porch_camera", "porch", "deck"])
+        if any(tok in normalized_area for tok in ("entry", "foyer")):
+            keywords.extend(["entry", "front_door"])
+
+        for st in all_cam_states:
+            if st.entity_id in cameras:
+                continue
+            attrs = st.attributes
+            is_blueiris = bool(
+                attrs.get("still_image_url")
+                or attrs.get("stream_source")
+                or "Group Cameras" in attrs
+            )
+            if not is_blueiris:
+                continue
+            bi_id = slugify(str(attrs.get("id", "")))
+            bi_name = slugify(str(attrs.get("name", "")))
+            eid_lower = st.entity_id.lower()
+            if bi_id == "index" or "all_cameras" in eid_lower or "cycle" in eid_lower:
+                continue
+            if any(
+                kw and len(kw) >= 3 and (bi_name == kw or bi_id == kw or kw in bi_name or f"_{kw}" in eid_lower)
+                for kw in keywords
+            ):
+                cameras.append(st.entity_id)
+
+        return cameras
+
 
 class MagicMetaArea(MagicArea):
     """Class for the meta simply magic areas that contain other areas."""

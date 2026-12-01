@@ -180,7 +180,6 @@ async def test_exterior_lighting_motion_restart_and_stay_on_after_clear(
     assert light_state is not None
     assert light_state.attributes.get(ATTR_EXTERIOR_LIGHTING_ACTIVE) is True
     assert light_state.attributes.get(ATTR_EXTERIOR_TRIGGER_REASON) == "motion"
-
     first_timer_ts = light_state.attributes.get(ATTR_EXTERIOR_TIMER_TS)
 
     # Fast forward 5 seconds and motion clears
@@ -216,6 +215,85 @@ async def test_exterior_lighting_camera_motion_restart(hass: HomeAssistant) -> N
     # Camera detects motion
     hass.states.async_set(
         "camera.test_porch_cam", "recording", {"motion_detected": True}
+    )
+    await hass.async_block_till_done()
+    await asyncio.sleep(0.1)
+
+    light_state = hass.states.get(light_entity)
+    assert light_state is not None
+    assert light_state.attributes.get(ATTR_EXTERIOR_LIGHTING_ACTIVE) is True
+    assert light_state.attributes.get(ATTR_EXTERIOR_TRIGGER_REASON) == "motion"
+
+
+async def test_nest_streaming_does_not_fake_motion_and_blueiris_triggers_and_cameras_exposed(
+    hass: HomeAssistant,
+) -> None:
+    """Verify 24/7 Nest 'streaming' token refreshes do NOT trigger exterior motion, BlueIris Triggers # / Alerts # increments DO trigger exterior motion, and AreaStateSensor exposes cameras."""
+    from ..const import ATTR_CAMERAS
+
+    hass.states.async_set("sun.sun", "below_horizon", {"elevation": -20.0})
+
+    # Setup an unassigned BlueIris camera for Back Patio and a Nest camera for Porch
+    hass.states.async_set(
+        "camera.green_and_fluffy_backdoor_camera",
+        "idle",
+        {
+            "id": "BDOOR",
+            "name": "Backdoor Camera",
+            "Is Online": True,
+            "Issue": False,
+            "Triggers #": 4,
+            "Alerts #": 1,
+            "still_image_url": "http://192.168.1.170:81/image/BDOOR",
+        },
+    )
+
+    _motion_sensor, _entry = await setup_exterior_area(hass, "back_patio")
+    light_entity = "light.simply_magic_areas_light_back_patio"
+    state_entity = "sensor.simply_magic_areas_state_back_patio"
+
+    # 1. Verify AreaStateSensor exposes the auto-matched BlueIris camera in `cameras`
+    state_obj = hass.states.get(state_entity)
+    assert state_obj is not None
+    assert "camera.green_and_fluffy_backdoor_camera" in state_obj.attributes.get(
+        ATTR_CAMERAS, []
+    )
+
+    # 2. Assign a 24/7 Google Nest streaming camera to back_patio and refresh its access_token
+    entity_registry = async_get_er(hass)
+    entity_registry.async_get_or_create(CAMERA_DOMAIN, "nest", "patio_nest")
+    entity_registry.async_update_entity("camera.nest_patio_nest", area_id="back_patio")
+    hass.states.async_set(
+        "camera.nest_patio_nest",
+        "streaming",
+        {"brand": "Google Nest", "access_token": "tok1", "supported_features": 2},
+    )
+    await hass.async_block_till_done()
+
+    # Clear any sunset trigger so we isolate camera events
+    hass.states.async_set(
+        "camera.nest_patio_nest",
+        "streaming",
+        {"brand": "Google Nest", "access_token": "tok2", "supported_features": 2},
+    )
+    await hass.async_block_till_done()
+    light_state = hass.states.get(light_entity)
+    assert light_state is not None
+    assert light_state.attributes.get(ATTR_EXTERIOR_TRIGGER_REASON) != "motion"
+
+    # 3. BlueIris camera stays 'idle', but Triggers # increments from 4 -> 5 -> triggers exterior motion!
+    hass.states.async_set(
+        "camera.green_and_fluffy_backdoor_camera",
+        "idle",
+        {
+            "id": "BDOOR",
+            "name": "Backdoor Camera",
+            "Is Online": True,
+            "Issue": False,
+            "Triggers #": 5,
+            "Alerts #": 1,
+            "still_image_url": "http://192.168.1.170:81/image/BDOOR",
+        },
     )
     await hass.async_block_till_done()
     await asyncio.sleep(0.1)

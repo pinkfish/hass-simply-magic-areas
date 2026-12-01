@@ -791,10 +791,14 @@ class AreaLightGroup(MagicEntity, LightGroup):
                         self._exterior_motion_sensor_change,
                     )
                 )
-            cam_entities = [
-                e[ATTR_ENTITY_ID]
-                for e in self.area.entities.get(CAMERA_DOMAIN, [])
-            ]
+            cam_entities = (
+                self.area.get_camera_entities()
+                if hasattr(self.area, "get_camera_entities")
+                else [
+                    e[ATTR_ENTITY_ID]
+                    for e in self.area.entities.get(CAMERA_DOMAIN, [])
+                ]
+            )
             if cam_entities:
                 self.async_on_remove(
                     async_track_state_change_event(
@@ -4259,15 +4263,19 @@ class AreaLightGroup(MagicEntity, LightGroup):
         if self.area.state in occupied_states:
             return True
 
-        # Check camera entities
-        cam_entities = [
-            e[ATTR_ENTITY_ID]
-            for e in self.area.entities.get(CAMERA_DOMAIN, [])
-        ]
+        # Check camera entities (never treat continuous 'streaming' state such as Google Nest 24/7 streams as motion)
+        cam_entities = (
+            self.area.get_camera_entities()
+            if hasattr(self.area, "get_camera_entities")
+            else [
+                e[ATTR_ENTITY_ID]
+                for e in self.area.entities.get(CAMERA_DOMAIN, [])
+            ]
+        )
         for cam_id in cam_entities:
             state = self.hass.states.get(cam_id)
             if state is not None:
-                if state.state in ("recording", "streaming", "motion", STATE_ON):
+                if state.state in ("recording", "motion", STATE_ON):
                     return True
                 if (
                     state.attributes.get("motion_detected") is True
@@ -4748,7 +4756,7 @@ class AreaLightGroup(MagicEntity, LightGroup):
 
     @callback
     def _camera_state_change(self, event: Event[EventStateChangedData]) -> None:
-        """Handle camera state changes or attribute updates for motion/person detection."""
+        """Handle camera state changes or attribute updates for motion/person/BlueIris trigger detection."""
         if not self.is_exterior:
             return
         if (
@@ -4759,16 +4767,40 @@ class AreaLightGroup(MagicEntity, LightGroup):
         new_state = event.data.get("new_state")
         if new_state is None:
             return
+        old_state = event.data.get("old_state")
 
-        is_motion = new_state.state in (
-            "recording",
-            "streaming",
-            "motion",
-            STATE_ON,
-        ) or (
-            new_state.attributes.get("motion_detected") is True
-            or new_state.attributes.get("person_detected") is True
+        # 1. Standard camera motion states (exclude 'streaming' so 24/7 Nest token refreshes never fake motion)
+        motion_states = ("recording", "motion", STATE_ON)
+        entered_motion_state = new_state.state in motion_states and (
+            old_state is None or old_state.state not in motion_states
         )
+        entered_motion_attr = (
+            new_state.attributes.get("motion_detected") is True
+            and (
+                old_state is None
+                or old_state.attributes.get("motion_detected") is not True
+            )
+        ) or (
+            new_state.attributes.get("person_detected") is True
+            and (
+                old_state is None
+                or old_state.attributes.get("person_detected") is not True
+            )
+        )
+
+        # 2. BlueIris camera trigger / alert counter increment detection (BlueIris cameras stay 'idle')
+        blueiris_triggered = False
+        if old_state is not None:
+            for bi_attr in ("Triggers #", "Alerts #"):
+                new_val = new_state.attributes.get(bi_attr)
+                old_val = old_state.attributes.get(bi_attr)
+                if new_val is not None and old_val is not None:
+                    with suppress(ValueError, TypeError):
+                        if float(new_val) > float(old_val):
+                            blueiris_triggered = True
+                            break
+
+        is_motion = entered_motion_state or entered_motion_attr or blueiris_triggered
 
         if is_motion:
             if not self._is_exterior_dark():
@@ -4825,10 +4857,14 @@ class AreaLightGroup(MagicEntity, LightGroup):
         if not self.is_exterior:
             return
         if entity_id.startswith("camera."):
-            cam_entities = [
-                e[ATTR_ENTITY_ID]
-                for e in self.area.entities.get(CAMERA_DOMAIN, [])
-            ]
+            cam_entities = (
+                self.area.get_camera_entities()
+                if hasattr(self.area, "get_camera_entities")
+                else [
+                    e[ATTR_ENTITY_ID]
+                    for e in self.area.entities.get(CAMERA_DOMAIN, [])
+                ]
+            )
             if entity_id in cam_entities:
                 self._camera_state_change(event)
 

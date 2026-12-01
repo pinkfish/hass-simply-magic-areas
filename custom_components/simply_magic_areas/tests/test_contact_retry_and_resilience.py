@@ -4815,6 +4815,8 @@ async def test_bedroom_sleep_does_not_flip_off_after_midnight_and_ignores_stuck_
     )
 
     # 6. Also verify stale last_seen (> 24h old, e.g. Node 86 last seen 3 months ago while reporting 95% battery)
+    #    - On a FRESH off->on trigger (e.g. 2 seconds ago, before Z-Wave JS updates last_seen), NEVER ignore it!
+    #    - Once stuck ON for > 10 minutes while last_seen is > 24h old, DO ignore it!
     hass.states.async_set(
         "sensor.z_wave_plus_motion_sensor_battery_level_5",
         "95.0",
@@ -4824,11 +4826,28 @@ async def test_bedroom_sleep_does_not_flip_off_after_midnight_and_ignores_stuck_
         "sensor.z_wave_plus_motion_sensor_last_seen_5",
         (datetime.now(UTC) - timedelta(days=90)).isoformat(),
     )
+    fresh_trigger_motion = State(
+        "binary_sensor.z_wave_plus_motion_sensor_motion_detection_5",
+        STATE_ON,
+        {"device_class": BinarySensorDeviceClass.MOTION},
+        last_changed=datetime.now(UTC) - timedelta(seconds=2),
+    )
+    hass.states._states[
+        "binary_sensor.z_wave_plus_motion_sensor_motion_detection_5"
+    ] = fresh_trigger_motion
+    assert (
+        pool_state_sensor._is_sensor_device_battery_dead_or_offline(
+            "binary_sensor.z_wave_plus_motion_sensor_motion_detection_5",
+            fresh_trigger_motion,
+        )
+        is False
+    )
+
     stale_node_motion = State(
         "binary_sensor.z_wave_plus_motion_sensor_motion_detection_5",
         STATE_ON,
         {"device_class": BinarySensorDeviceClass.MOTION},
-        last_changed=datetime.now(UTC) - timedelta(seconds=15),
+        last_changed=datetime.now(UTC) - timedelta(minutes=15),
     )
     hass.states._states[
         "binary_sensor.z_wave_plus_motion_sensor_motion_detection_5"
@@ -4840,6 +4859,38 @@ async def test_bedroom_sleep_does_not_flip_off_after_midnight_and_ignores_stuck_
         )
         is True
     )
+
+    # 7. CRITICAL REGRESSION: An unrelated dead/offline device in the SAME room (e.g. a wall switch
+    #    or spare sensor with 0% battery or old last_seen) MUST NEVER cause a healthy motion sensor
+    #    in that room to be ignored!
+    hass.states.async_set(
+        "sensor.unrelated_kitchen_remote_battery",
+        "0.0",
+        {"device_class": "battery", "unit_of_measurement": "%"},
+    )
+    hass.states.async_set(
+        "sensor.unrelated_kitchen_switch_last_seen",
+        (datetime.now(UTC) - timedelta(days=30)).isoformat(),
+    )
+    pool_room.entities["sensor"] = [
+        {"entity_id": "sensor.unrelated_kitchen_remote_battery"},
+        {"entity_id": "sensor.unrelated_kitchen_switch_last_seen"},
+    ]
+    healthy_motion = State(
+        "binary_sensor.healthy_room_motion",
+        STATE_ON,
+        {"device_class": BinarySensorDeviceClass.MOTION},
+        last_changed=datetime.now(UTC) - timedelta(seconds=1),
+    )
+    hass.states._states["binary_sensor.healthy_room_motion"] = healthy_motion
+    pool_state_sensor._sensors = ["binary_sensor.healthy_room_motion"]
+    assert (
+        pool_state_sensor._is_sensor_device_battery_dead_or_offline(
+            "binary_sensor.healthy_room_motion", healthy_motion
+        )
+        is False
+    )
+    assert pool_state_sensor._get_sensors_state() is True
 
 
 async def test_multi_sensor_disagreement_human_switch_pulse_media_player_and_wasp_in_box(

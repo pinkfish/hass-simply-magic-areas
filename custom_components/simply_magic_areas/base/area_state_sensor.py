@@ -584,67 +584,70 @@ class AreaStateSensor(MagicEntity, SensorEntity):
         return False
 
     def _get_sibling_entity_ids_for_sensor(self, sensor_id: str) -> list[str]:
-        """Return all sibling entity IDs on the same Home Assistant device or matching prefix/suffix."""
+        """Return sibling entity IDs belonging strictly to the SAME physical device as sensor_id."""
         siblings: list[str] = []
         if self.hass is None:
             return siblings
 
+        found_device_in_registry = False
         with suppress(Exception):
             ent_reg = er.async_get(self.hass)
             entry = ent_reg.async_get(sensor_id)
             if entry is not None and entry.device_id:
+                found_device_in_registry = True
                 for dev_entry in er.async_entries_for_device(
                     ent_reg, entry.device_id, include_disabled_entities=False
                 ):
-                    if dev_entry.entity_id != sensor_id and dev_entry.entity_id not in siblings:
+                    if (
+                        dev_entry.entity_id != sensor_id
+                        and dev_entry.entity_id not in siblings
+                    ):
                         siblings.append(dev_entry.entity_id)
 
-        if isinstance(getattr(self.area, "entities", None), dict):
-            for domain_ents in self.area.entities.values():
-                if not isinstance(domain_ents, list):
-                    continue
-                for ent_meta in domain_ents:
-                    eid = ent_meta.get(ATTR_ENTITY_ID) if isinstance(ent_meta, dict) else None
-                    if eid and eid != sensor_id and eid not in siblings:
-                        siblings.append(eid)
-
-        # Also match common Z-Wave / Zigbee entity naming patterns in hass.states
-        # e.g. binary_sensor.z_wave_plus_motion_sensor_motion_detection_5 ->
-        #      sensor.z_wave_plus_motion_sensor_battery_level_5
-        #      button.z_wave_plus_motion_sensor_idle_home_security_motion_sensor_status_5
-        obj_id = sensor_id.split(".", 1)[-1]
-        m = re.match(
-            r"^(?P<base>.+?)_(?:motion_detection|sensor_state_motion|motion|occupancy|presence)(?P<suffix>_\d+)?$",
-            obj_id,
-        )
-        if m:
-            base = m.group("base")
-            suffix = m.group("suffix") or ""
-            candidate_ids = [
-                f"{SENSOR_DOMAIN}.{base}_battery_level{suffix}",
-                f"{SENSOR_DOMAIN}.{base}_battery{suffix}",
-                f"{BINARY_SENSOR_DOMAIN}.{base}_replace_battery_now{suffix}",
-                f"{BINARY_SENSOR_DOMAIN}.{base}_low_battery_level{suffix}",
-                f"{BINARY_SENSOR_DOMAIN}.{base}_low_battery{suffix}",
-                f"{SENSOR_DOMAIN}.{base}_node_status{suffix}",
-                f"{SENSOR_DOMAIN}.{base}_last_seen{suffix}",
-                f"{BUTTON_DOMAIN}.{base}_idle_home_security_motion_sensor_status{suffix}",
-            ]
-            for cid in candidate_ids:
-                if cid not in siblings and self.hass.states.get(cid) is not None:
-                    siblings.append(cid)
+        # Fallback only when entity is not registered to a device in EntityRegistry:
+        # match exact Z-Wave / Zigbee entity naming pattern for the SAME device.
+        if not found_device_in_registry:
+            obj_id = sensor_id.split(".", 1)[-1]
+            m = re.match(
+                r"^(?P<base>.+?)_(?:motion_detection|sensor_state_motion|motion|occupancy|presence)(?P<suffix>_\d+)?$",
+                obj_id,
+            )
+            if m:
+                base = m.group("base")
+                suffix = m.group("suffix") or ""
+                candidate_ids = [
+                    f"{SENSOR_DOMAIN}.{base}_battery_level{suffix}",
+                    f"{SENSOR_DOMAIN}.{base}_battery{suffix}",
+                    f"{BINARY_SENSOR_DOMAIN}.{base}_replace_battery_now{suffix}",
+                    f"{BINARY_SENSOR_DOMAIN}.{base}_low_battery_level{suffix}",
+                    f"{BINARY_SENSOR_DOMAIN}.{base}_low_battery{suffix}",
+                    f"{SENSOR_DOMAIN}.{base}_node_status{suffix}",
+                    f"{SENSOR_DOMAIN}.{base}_last_seen{suffix}",
+                    f"{BUTTON_DOMAIN}.{base}_idle_home_security_motion_sensor_status{suffix}",
+                ]
+                for cid in candidate_ids:
+                    if cid not in siblings and self.hass.states.get(cid) is not None:
+                        siblings.append(cid)
 
         return siblings
 
     def _is_sensor_device_battery_dead_or_offline(
         self, sensor_id: str, entity_state: State | None = None
     ) -> bool:
-        """Return True if the sensor's parent device has a dead battery (0%), replace_battery_now=on, node_status=dead, or stale last_seen (>24h old while stuck ON)."""
+        """Return True if the sensor's OWN device has a dead battery (0%), replace_battery_now=on, node_status=dead, or stale last_seen (>24h old while stuck ON)."""
         if self.hass is None or self.area.is_meta():
             return False
         state = entity_state or self.hass.states.get(sensor_id)
         if state is None:
             return False
+
+        now = datetime.now(UTC)
+        sensor_last_changed = getattr(state, "last_changed", None)
+        state_age_seconds = (
+            (now - sensor_last_changed).total_seconds()
+            if isinstance(sensor_last_changed, datetime)
+            else None
+        )
 
         # 1. Check direct battery attributes on the sensor itself
         for batt_attr in ("battery_level", "battery"):
@@ -655,8 +658,6 @@ class AreaStateSensor(MagicEntity, SensorEntity):
                         return True
 
         siblings = self._get_sibling_entity_ids_for_sensor(sensor_id)
-        now = datetime.now(UTC)
-        sensor_last_changed = getattr(state, "last_changed", None)
 
         for sib_id in siblings:
             sib_state = self.hass.states.get(sib_id)
@@ -691,14 +692,15 @@ class AreaStateSensor(MagicEntity, SensorEntity):
             ):
                 return True
 
-            # Check Z-Wave / device last_seen timestamp:
-            # 1) If the device hasn't been seen for > 24 hours (and last_seen is older than
-            #    the motion sensor's restored last_changed timestamp), its ON state is a stale
-            #    cached state from an offline/dead battery node.
-            # 2) If the Z-Wave node woke up for its periodic check-in (last_seen updated >= 30 min
-            #    AFTER motion_sensor.last_changed) while motion_sensor.last_changed has been stuck
-            #    ON for > 30 min without re-triggering, the node missed its "Idle" packet.
-            if sib_id.startswith(f"{SENSOR_DOMAIN}.") and "last_seen" in sib_lower:
+            # Check Z-Wave / device last_seen timestamp ONLY when the motion sensor has
+            # already been continuously ON for > 10 minutes (never on a fresh off -> on
+            # motion trigger, because Z-Wave JS updates motion_detection BEFORE last_seen!).
+            if (
+                sib_id.startswith(f"{SENSOR_DOMAIN}.")
+                and "last_seen" in sib_lower
+                and state_age_seconds is not None
+                and state_age_seconds > 600
+            ):
                 last_seen_dt = dt_util.parse_datetime(str(sib_state.state))
                 if last_seen_dt is not None:
                     last_seen_utc = dt_util.as_utc(last_seen_dt)
@@ -709,7 +711,7 @@ class AreaStateSensor(MagicEntity, SensorEntity):
                         return True
                     if (
                         isinstance(sensor_last_changed, datetime)
-                        and (now - sensor_last_changed).total_seconds() > 1800
+                        and state_age_seconds > 1800
                         and (last_seen_utc - sensor_last_changed).total_seconds() > 1800
                         and not self._is_any_area_light_on()
                     ):
@@ -752,26 +754,11 @@ class AreaStateSensor(MagicEntity, SensorEntity):
     def _get_effective_sensor_age_seconds(
         self, sensor_id: str, state: State
     ) -> float | None:
-        """Return effective age in seconds of a sensor's current state, accounting for HA restart timestamps via sibling last_seen."""
-        now = datetime.now(UTC)
+        """Return age in seconds since this sensor's state last changed."""
         last_changed = getattr(state, "last_changed", None)
-        age_seconds: float | None = (
-            (now - last_changed).total_seconds()
-            if isinstance(last_changed, datetime)
-            else None
-        )
-        for sib_id in self._get_sibling_entity_ids_for_sensor(sensor_id):
-            if sib_id.startswith(f"{SENSOR_DOMAIN}.") and "last_seen" in sib_id.lower():
-                sib_state = self.hass.states.get(sib_id)
-                if sib_state is not None and sib_state.state not in INVALID_STATES:
-                    last_seen_dt = dt_util.parse_datetime(str(sib_state.state))
-                    if last_seen_dt is not None:
-                        last_seen_age = (
-                            now - dt_util.as_utc(last_seen_dt)
-                        ).total_seconds()
-                        if age_seconds is None or last_seen_age > age_seconds:
-                            age_seconds = last_seen_age
-        return age_seconds
+        if not isinstance(last_changed, datetime):
+            return None
+        return (datetime.now(UTC) - last_changed).total_seconds()
 
     def _is_pir_disagreeing_with_companion_sensors(
         self, sensor_id: str, age_seconds: float

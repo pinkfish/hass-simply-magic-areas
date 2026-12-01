@@ -20,6 +20,7 @@ from homeassistant.components.button import (
     SERVICE_PRESS,
 )
 from homeassistant.components.light import DOMAIN as LIGHT_DOMAIN
+from homeassistant.components.media_player import DOMAIN as MEDIA_PLAYER_DOMAIN
 from homeassistant.components.sensor import (
     DOMAIN as SENSOR_DOMAIN,
 )
@@ -33,6 +34,7 @@ from homeassistant.const import (
     ATTR_ENTITY_ID,
     STATE_OFF,
     STATE_ON,
+    STATE_PLAYING,
     STATE_UNAVAILABLE,
     STATE_UNKNOWN,
 )
@@ -57,6 +59,7 @@ from ..const import (
     ATTR_EXTENDED_TIMEOUT_TS,
     ATTR_FILTERED_FAN_SENSORS,
     ATTR_HUMIDITY_ON,
+    ATTR_IGNORED_STUCK_SENSORS,
     ATTR_LAST_ACTIVE_SENSORS,
     ATTR_LAST_OFF_TIME,
     ATTR_LIGHTING_PROFILE,
@@ -65,6 +68,7 @@ from ..const import (
     ATTR_RADAR_FAN_OVERRIDE_SENSORS,
     ATTR_STATE,
     ATTR_TYPE,
+    ATTR_WASP_IN_BOX_ACTIVE,
     CONF_CHILD_AREAS,
     CONF_CLEAR_TIMEOUT,
     CONF_EXTENDED_TIMEOUT,
@@ -100,11 +104,16 @@ from ..const import (
     DEFAULT_MMWAVE_FAN_FILTER,
     DEFAULT_MQTT_ROOM_PRESENCE,
     DEFAULT_ON_STATES,
+    DEFAULT_PIR_MMWAVE_DISAGREEMENT_TIMEOUT,
+    DEFAULT_PIR_SIBLING_DISAGREEMENT_TIMEOUT,
     DEFAULT_PRESENCE_DEVICE_PLATFORMS,
     DEFAULT_PRESENCE_DEVICE_SENSOR_CLASS,
+    DEFAULT_STALE_MEDIA_PLAYER_NIGHT_TIMEOUT,
     DEFAULT_STUCK_MOTION_SENSOR_TIMEOUT,
     DEFAULT_UNOCCUPIED_WHEN_LIGHTS_OFF,
     DEFAULT_UPDATE_INTERVAL,
+    DEFAULT_WASP_IN_BOX_MAX_HOLD_TIMEOUT,
+    EXHAUST_AREA_KEYWORDS,
     INVALID_STATES,
     MODULE_DATA,
 )
@@ -149,6 +158,9 @@ class AreaStateSensor(MagicEntity, SensorEntity):
         self._sensor_changed_in_extended: bool = False
         self._contact_triggered: bool = False
         self._filtered_fan_sensors: list[str] = []
+        self._ignored_stuck_sensors: list[str] = []
+        self._wasp_in_box_latched: bool = False
+        self._wasp_in_box_since: datetime | None = None
         self._mmwave_filter: MMWaveFanFilter = MMWaveFanFilter(area.hass, area)
 
     async def async_added_to_hass(self) -> None:
@@ -435,6 +447,86 @@ class AreaStateSensor(MagicEntity, SensorEntity):
                 return True
         return False
 
+    def _is_mmwave_or_occupancy_sensor(
+        self, sensor_id: str, entity_state: State | None = None
+    ) -> bool:
+        """Return True if the sensor is an mmWave / radar / continuous occupancy or presence binary sensor."""
+        if not sensor_id.startswith(f"{BINARY_SENSOR_DOMAIN}."):
+            return False
+        if self._is_contact_sensor(sensor_id, entity_state):
+            return False
+        state = entity_state or self.hass.states.get(sensor_id)
+        if state is not None:
+            dev_class = state.attributes.get(ATTR_DEVICE_CLASS)
+            if dev_class in (
+                BinarySensorDeviceClass.OCCUPANCY,
+                BinarySensorDeviceClass.PRESENCE,
+                "occupancy",
+                "presence",
+            ):
+                return True
+        if isinstance(getattr(self.area, "entities", None), dict):
+            for entity_meta in self.area.entities.get(BINARY_SENSOR_DOMAIN, []):
+                if (
+                    isinstance(entity_meta, dict)
+                    and entity_meta.get(ATTR_ENTITY_ID) == sensor_id
+                ):
+                    dev_class = entity_meta.get(ATTR_DEVICE_CLASS)
+                    if dev_class in (
+                        BinarySensorDeviceClass.OCCUPANCY,
+                        BinarySensorDeviceClass.PRESENCE,
+                        "occupancy",
+                        "presence",
+                    ):
+                        return True
+        sensor_lower = sensor_id.lower()
+        return any(
+            kw in sensor_lower
+            for kw in ("mmwave", "radar", "occupancy", "presence")
+        )
+
+    def _is_enclosed_bathroom_or_toilet_area(self) -> bool:
+        """Return True if this area is a bathroom, toilet, powder room, WC, or en-suite."""
+        if self.area.is_meta() or self.area.is_exterior():
+            return False
+        tokens = " ".join(
+            [
+                str(getattr(self.area, "slug", "") or "").lower(),
+                str(getattr(self.area, "id", "") or "").lower(),
+                str(getattr(self.area, "name", "") or "").lower(),
+            ]
+        )
+        return any(kw in tokens for kw in EXHAUST_AREA_KEYWORDS)
+
+    def _get_area_door_contact_sensors(self) -> list[str]:
+        """Return door/opening contact binary sensors in this area."""
+        doors: list[str] = []
+        for sid in self._sensors:
+            if self._is_contact_sensor(sid):
+                doors.append(sid)
+        if isinstance(getattr(self.area, "entities", None), dict):
+            for ent_meta in self.area.entities.get(BINARY_SENSOR_DOMAIN, []):
+                if not isinstance(ent_meta, dict):
+                    continue
+                eid = ent_meta.get(ATTR_ENTITY_ID)
+                if eid and eid not in doors and self._is_contact_sensor(eid):
+                    doors.append(eid)
+        return doors
+
+    def _are_all_area_doors_closed(self) -> bool:
+        """Return True if the area has at least one door contact sensor and all of them are currently closed (STATE_OFF)."""
+        doors = self._get_area_door_contact_sensors()
+        if not doors:
+            return False
+        valid_doors = []
+        for did in doors:
+            st = self.hass.states.get(did)
+            if st is not None and st.state not in INVALID_STATES:
+                valid_doors.append(st)
+        if not valid_doors:
+            return False
+        return all(st.state == STATE_OFF for st in valid_doors)
+
     def _is_pir_motion_sensor(
         self, sensor_id: str, entity_state: State | None = None
     ) -> bool:
@@ -596,9 +688,13 @@ class AreaStateSensor(MagicEntity, SensorEntity):
             ):
                 return True
 
-            # Check Z-Wave / device last_seen timestamp: if the device hasn't been seen
-            # for > 24 hours (and last_seen is older than the motion sensor's restored
-            # last_changed timestamp), its ON state is a stale cached state from an offline/dead battery node
+            # Check Z-Wave / device last_seen timestamp:
+            # 1) If the device hasn't been seen for > 24 hours (and last_seen is older than
+            #    the motion sensor's restored last_changed timestamp), its ON state is a stale
+            #    cached state from an offline/dead battery node.
+            # 2) If the Z-Wave node woke up for its periodic check-in (last_seen updated >= 30 min
+            #    AFTER motion_sensor.last_changed) while motion_sensor.last_changed has been stuck
+            #    ON for > 30 min without re-triggering, the node missed its "Idle" packet.
             if sib_id.startswith(f"{SENSOR_DOMAIN}.") and "last_seen" in sib_lower:
                 last_seen_dt = dt_util.parse_datetime(str(sib_state.state))
                 if last_seen_dt is not None:
@@ -606,6 +702,13 @@ class AreaStateSensor(MagicEntity, SensorEntity):
                     if (now - last_seen_utc).total_seconds() > 86400 and (
                         not isinstance(sensor_last_changed, datetime)
                         or last_seen_utc < (sensor_last_changed - timedelta(minutes=5))
+                    ):
+                        return True
+                    if (
+                        isinstance(sensor_last_changed, datetime)
+                        and (now - sensor_last_changed).total_seconds() > 1800
+                        and (last_seen_utc - sensor_last_changed).total_seconds() > 1800
+                        and not self._is_any_area_light_on()
                     ):
                         return True
 
@@ -643,28 +746,180 @@ class AreaStateSensor(MagicEntity, SensorEntity):
                 )
                 break
 
+    def _get_effective_sensor_age_seconds(
+        self, sensor_id: str, state: State
+    ) -> float | None:
+        """Return effective age in seconds of a sensor's current state, accounting for HA restart timestamps via sibling last_seen."""
+        now = datetime.now(UTC)
+        last_changed = getattr(state, "last_changed", None)
+        age_seconds: float | None = (
+            (now - last_changed).total_seconds()
+            if isinstance(last_changed, datetime)
+            else None
+        )
+        for sib_id in self._get_sibling_entity_ids_for_sensor(sensor_id):
+            if sib_id.startswith(f"{SENSOR_DOMAIN}.") and "last_seen" in sib_id.lower():
+                sib_state = self.hass.states.get(sib_id)
+                if sib_state is not None and sib_state.state not in INVALID_STATES:
+                    last_seen_dt = dt_util.parse_datetime(str(sib_state.state))
+                    if last_seen_dt is not None:
+                        last_seen_age = (
+                            now - dt_util.as_utc(last_seen_dt)
+                        ).total_seconds()
+                        if age_seconds is None or last_seen_age > age_seconds:
+                            age_seconds = last_seen_age
+        return age_seconds
+
+    def _is_pir_disagreeing_with_companion_sensors(
+        self, sensor_id: str, age_seconds: float
+    ) -> str | None:
+        """Return a reason string if a PIR sensor is stuck ON while companion mmWave or sibling PIR sensors in the same room confirm the room is clear."""
+        now = datetime.now(UTC)
+        companion_mmwave_off = False
+        companion_mmwave_active = False
+        companion_pir_off = False
+        companion_pir_active = False
+
+        for other_id in self._sensors:
+            if other_id == sensor_id:
+                continue
+            other_st = self.hass.states.get(other_id)
+            if other_st is None or other_st.state in INVALID_STATES:
+                continue
+            if self._is_contact_sensor(other_id, other_st):
+                continue
+
+            other_last_changed = getattr(other_st, "last_changed", None)
+            other_off_age = (
+                (now - other_last_changed).total_seconds()
+                if isinstance(other_last_changed, datetime)
+                else 0.0
+            )
+
+            if self._is_mmwave_or_occupancy_sensor(other_id, other_st):
+                if other_st.state == STATE_OFF:
+                    if other_off_age >= 300.0:
+                        companion_mmwave_off = True
+                else:
+                    companion_mmwave_active = True
+            elif self._is_pir_motion_sensor(other_id, other_st):
+                if other_st.state == STATE_OFF:
+                    if other_off_age >= 300.0:
+                        companion_pir_off = True
+                elif not self._is_sensor_device_battery_dead_or_offline(
+                    other_id, other_st
+                ):
+                    other_age = self._get_effective_sensor_age_seconds(
+                        other_id, other_st
+                    )
+                    if (
+                        other_age is not None
+                        and other_age < DEFAULT_PIR_SIBLING_DISAGREEMENT_TIMEOUT
+                    ):
+                        companion_pir_active = True
+
+        # 1. Room also has an mmWave / continuous occupancy sensor that has been OFF for >= 5 minutes
+        #    while this PIR sensor has been continuously ON for > 10 minutes:
+        if (
+            companion_mmwave_off
+            and not companion_mmwave_active
+            and age_seconds > DEFAULT_PIR_MMWAVE_DISAGREEMENT_TIMEOUT
+        ):
+            return "mmwave_disagreement"
+
+        # 2. Room has another PIR sensor that has been OFF for >= 5 minutes and all lights are OFF
+        #    while this PIR sensor has been continuously ON for > 15 minutes:
+        if (
+            companion_pir_off
+            and not companion_pir_active
+            and not companion_mmwave_active
+            and not self._is_any_area_light_on()
+            and age_seconds > DEFAULT_PIR_SIBLING_DISAGREEMENT_TIMEOUT
+        ):
+            return "sibling_pir_disagreement"
+
+        return None
+
+    def _get_stuck_pir_reason(
+        self, sensor_id: str, entity_state: State | None = None
+    ) -> str | None:
+        """Return the reason string if a PIR motion sensor is dead-battery, offline, disagreeing with companion sensors, or stuck ON > 1h with lights OFF."""
+        if self.area.is_meta():
+            return None
+        state = entity_state or self.hass.states.get(sensor_id)
+        if state is None or not self._is_pir_motion_sensor(sensor_id, state):
+            return None
+        if self._is_sensor_device_battery_dead_or_offline(sensor_id, state):
+            self._try_press_zwave_idle_motion_button(sensor_id)
+            return "battery_dead_or_offline"
+
+        age_seconds = self._get_effective_sensor_age_seconds(sensor_id, state)
+        if age_seconds is None:
+            return None
+
+        disagree_reason = self._is_pir_disagreeing_with_companion_sensors(
+            sensor_id, age_seconds
+        )
+        if disagree_reason is not None:
+            self._try_press_zwave_idle_motion_button(sensor_id)
+            return disagree_reason
+
+        if (
+            age_seconds > DEFAULT_STUCK_MOTION_SENSOR_TIMEOUT
+            and not self._is_any_area_light_on()
+        ):
+            self._try_press_zwave_idle_motion_button(sensor_id)
+            return "stuck_on_timeout"
+
+        return None
+
     def _is_stuck_pir_motion_sensor(
         self, sensor_id: str, entity_state: State | None = None
     ) -> bool:
-        """Return True if a PIR motion sensor has a dead battery/offline node OR has been stuck continuously ON for > 1 hour while all area lights are OFF."""
-        if self.area.is_meta():
-            return False
+        """Return True if a PIR motion sensor is dead-battery/offline, disagreeing with companion sensors, or stuck ON > 1h with lights OFF."""
+        return self._get_stuck_pir_reason(sensor_id, entity_state) is not None
+
+    def _is_stale_or_non_playing_media_player(
+        self, sensor_id: str, entity_state: State | None = None
+    ) -> str | None:
+        """Return a reason if a media_player presence entity is not actively playing or has been left playing overnight in an unlit room with no physical presence."""
+        if not sensor_id.startswith(f"{MEDIA_PLAYER_DOMAIN}."):
+            return None
         state = entity_state or self.hass.states.get(sensor_id)
-        if state is None or not self._is_pir_motion_sensor(sensor_id, state):
-            return False
-        if self._is_sensor_device_battery_dead_or_offline(sensor_id, state):
-            self._try_press_zwave_idle_motion_button(sensor_id)
-            return True
+        if state is None:
+            return "unavailable"
+        # Media players only indicate active occupancy when actually 'playing' (never 'on', 'idle', 'paused', 'standby')
+        if state.state.lower() != STATE_PLAYING:
+            return "not_playing"
+
         last_changed = getattr(state, "last_changed", None)
         if not isinstance(last_changed, datetime):
-            return False
-        age_seconds = (datetime.now(UTC) - last_changed).total_seconds()
-        if age_seconds <= DEFAULT_STUCK_MOTION_SENSOR_TIMEOUT:
-            return False
-        if not self._is_any_area_light_on():
-            self._try_press_zwave_idle_motion_button(sensor_id)
-            return True
-        return False
+            return None
+        playing_age = (datetime.now(UTC) - last_changed).total_seconds()
+        if (
+            playing_age > DEFAULT_STALE_MEDIA_PLAYER_NIGHT_TIMEOUT
+            and not self._is_any_area_light_on()
+        ):
+            # Check if any physical binary presence sensor in the room is currently ON
+            has_physical_sensor = False
+            has_active_physical_sensor = False
+            for other_id in self._sensors:
+                if not other_id.startswith(f"{BINARY_SENSOR_DOMAIN}."):
+                    continue
+                if self._is_contact_sensor(other_id):
+                    continue
+                has_physical_sensor = True
+                other_st = self.hass.states.get(other_id)
+                if (
+                    other_st is not None
+                    and other_st.state == STATE_ON
+                    and not self._is_stuck_pir_motion_sensor(other_id, other_st)
+                ):
+                    has_active_physical_sensor = True
+                    break
+            if not has_physical_sensor or not has_active_physical_sensor:
+                return "stale_background_media_player"
+        return None
 
     def _load_presence_sensors(self) -> None:
         if self.area.is_meta():
@@ -779,6 +1034,17 @@ class AreaStateSensor(MagicEntity, SensorEntity):
         self._attr_extra_state_attributes[ATTR_RADAR_FAN_OVERRIDE_SENSORS] = getattr(
             self, "_radar_fan_override_sensors", []
         )
+        ignored_stuck = getattr(self, "_ignored_stuck_sensors", [])
+        if ignored_stuck:
+            self._attr_extra_state_attributes[ATTR_IGNORED_STUCK_SENSORS] = (
+                ignored_stuck
+            )
+        else:
+            self._attr_extra_state_attributes.pop(ATTR_IGNORED_STUCK_SENSORS, None)
+        if getattr(self, "_wasp_in_box_latched", False):
+            self._attr_extra_state_attributes[ATTR_WASP_IN_BOX_ACTIVE] = True
+        else:
+            self._attr_extra_state_attributes.pop(ATTR_WASP_IN_BOX_ACTIVE, None)
 
         if self.area.is_meta():
             self._attr_extra_state_attributes[ATTR_ACTIVE_AREAS] = (
@@ -1003,11 +1269,20 @@ class AreaStateSensor(MagicEntity, SensorEntity):
 
     @callback
     def _light_group_state_change(self, event: Event[EventStateChangedData]) -> None:
-        """Re-evaluate area state when light group enters manual-off or bedroom lights turn off/on."""
+        """Re-evaluate area state when light group enters manual-off, bedroom lights turn off/on, or a user manually operates a wall switch/dimmer."""
         new_state = event.data.get("new_state")
         if new_state is None or new_state.state in INVALID_STATES:
             return
+        old_state = event.data.get("old_state")
+        entity_id = str(event.data.get("entity_id", ""))
         if self._is_lights_off_unoccupied_enabled():
+            if (
+                new_state.state == STATE_OFF
+                and getattr(self, "_wasp_in_box_latched", False)
+                and self._are_all_area_lights_off()
+            ):
+                self._wasp_in_box_latched = False
+                self._wasp_in_box_since = None
             self._trigger_update_state()
             return
         if (
@@ -1016,7 +1291,68 @@ class AreaStateSensor(MagicEntity, SensorEntity):
             and self.area.state == AreaState.AREA_STATE_OCCUPIED
         ):
             self._last_manual_off_time = datetime.now(UTC)
+            if getattr(self, "_wasp_in_box_latched", False):
+                self._wasp_in_box_latched = False
+                self._wasp_in_box_since = None
             self._trigger_update_state()
+            return
+
+        # Human switch / dimmer interaction in the room acts as an occupancy pulse
+        # when the area has a stuck/dead-battery sensor, is in extended state, or is an enclosed bathroom/toilet with closed doors.
+        if (
+            not self.area.is_meta()
+            and bool(self._sensors)
+            and new_state.state == STATE_ON
+            and self.area.is_control_enabled(ControlType.System)
+            and (
+                self.area.state == AreaState.AREA_STATE_EXTENDED
+                or bool(getattr(self, "_ignored_stuck_sensors", None))
+                or any(
+                    self._is_sensor_device_battery_dead_or_offline(sid)
+                    for sid in self._sensors
+                )
+                or (
+                    self._is_enclosed_bathroom_or_toilet_area()
+                    and self._are_all_area_doors_closed()
+                )
+            )
+        ):
+            area_lg_id = self.area.simply_magic_entity_id(
+                LIGHT_DOMAIN, EntityNames.LIGHT
+            )
+            lg_obj = getattr(self.area, "_light_group", None)
+            now_ts = datetime.now(UTC).timestamp()
+            in_auto_transition = (
+                lg_obj is not None
+                and now_ts < float(getattr(lg_obj, "_automation_transition_until", 0.0))
+                and not new_state.attributes.get(ATTR_MANUAL_CONTROL)
+            )
+            is_manual_switch_event = bool(
+                new_state.attributes.get(ATTR_MANUAL_CONTROL) is True
+                or (
+                    entity_id != area_lg_id
+                    and not in_auto_transition
+                    and (
+                        old_state is None
+                        or old_state.state == STATE_OFF
+                        or old_state.attributes.get("brightness")
+                        != new_state.attributes.get("brightness")
+                    )
+                )
+            )
+            if is_manual_switch_event:
+                self._contact_triggered = True
+                self._last_off_time = datetime.now(UTC)
+                if (
+                    self._is_enclosed_bathroom_or_toilet_area()
+                    and self._are_all_area_doors_closed()
+                ):
+                    self._wasp_in_box_latched = True
+                    if self._wasp_in_box_since is None:
+                        self._wasp_in_box_since = datetime.now(UTC)
+                self._remove_clear_timeout()
+                self._remove_extended_timeout()
+                self._trigger_update_state()
 
     @callback
     def _group_entity_state_change(self, event: Event[EventStateChangedData]) -> None:
@@ -1268,6 +1604,19 @@ class AreaStateSensor(MagicEntity, SensorEntity):
                 old_state_val,
                 to_state,
             )
+            if to_state == STATE_ON:
+                # Door opened -> release any closed-door wasp-in-a-box latch
+                self._wasp_in_box_latched = False
+                self._wasp_in_box_since = None
+            elif (
+                to_state == STATE_OFF
+                and self._is_enclosed_bathroom_or_toilet_area()
+                and self.area.state == AreaState.AREA_STATE_OCCUPIED
+                and self._are_all_area_doors_closed()
+            ):
+                # Door closed while bathroom/toilet is occupied -> engage wasp-in-a-box latch
+                self._wasp_in_box_latched = True
+                self._wasp_in_box_since = datetime.now(UTC)
             self._contact_triggered = True
             self._last_off_time = datetime.now(UTC)
             self._attr_extra_state_attributes[ATTR_LAST_ACTIVE_SENSORS] = [entity_id]
@@ -1339,6 +1688,7 @@ class AreaStateSensor(MagicEntity, SensorEntity):
         available_continuous_sensors: list[str] = []
         filtered_fan_sensors: list[str] = []
         radar_fan_override_sensors: list[str] = []
+        ignored_stuck_sensors: list[str] = []
         active_areas: set[str] = set()
 
         adv_conf = self.area.feature_config(CONF_FEATURE_ADVANCED_LIGHT_GROUPS)
@@ -1391,14 +1741,32 @@ class AreaStateSensor(MagicEntity, SensorEntity):
                     meta_occupied_states if is_area_state_sensor else valid_states
                 )
 
+                if sensor.startswith(f"{MEDIA_PLAYER_DOMAIN}."):
+                    mp_ignore_reason = self._is_stale_or_non_playing_media_player(
+                        sensor, entity
+                    )
+                    if mp_ignore_reason is not None:
+                        if (
+                            entity.state in sensor_valid_states
+                            or entity.state.lower() == STATE_PLAYING
+                        ) and mp_ignore_reason == "stale_background_media_player":
+                            ignored_stuck_sensors.append(
+                                f"{sensor} ({mp_ignore_reason})"
+                            )
+                        continue
+                    active_sensors.append(sensor)
+                    continue
+
                 if entity.state in sensor_valid_states:
-                    if self._is_stuck_pir_motion_sensor(sensor, entity):
+                    stuck_reason = self._get_stuck_pir_reason(sensor, entity)
+                    if stuck_reason is not None:
                         _LOGGER.info(
-                            "[Area: %s] Ignoring stuck PIR motion sensor %s (stuck ON since %s with lights OFF)",
+                            "[Area: %s] Ignoring stuck PIR motion sensor %s (%s)",
                             self.area.slug,
                             sensor,
-                            getattr(entity, "last_changed", None),
+                            stuck_reason,
                         )
+                        ignored_stuck_sensors.append(f"{sensor} ({stuck_reason})")
                         continue
                     if enable_mmwave_filter and self._mmwave_filter:
                         is_fan, has_human, has_signals = (
@@ -1592,15 +1960,53 @@ class AreaStateSensor(MagicEntity, SensorEntity):
                 self._attr_extra_state_attributes[ATTR_HUMIDITY_ON] = False
                 self._last_off_time = datetime.now(UTC)
 
+        # Wasp-in-a-Box closed-door latch for enclosed bathrooms/toilets with door contact sensors:
+        # If motion/presence was detected while the bathroom/toilet door is closed (STATE_OFF),
+        # maintain occupancy while the door remains continuously closed (up to 45 min max).
+        if self._is_enclosed_bathroom_or_toilet_area():
+            if self._are_all_area_doors_closed():
+                if active_sensors:
+                    self._wasp_in_box_latched = True
+                    if self._wasp_in_box_since is None:
+                        self._wasp_in_box_since = datetime.now(UTC)
+                elif self._wasp_in_box_latched:
+                    since = self._wasp_in_box_since or datetime.now(UTC)
+                    if (
+                        datetime.now(UTC) - since
+                    ).total_seconds() <= DEFAULT_WASP_IN_BOX_MAX_HOLD_TIMEOUT and not self._is_light_manually_off():
+                        doors = self._get_area_door_contact_sensors()
+                        if doors:
+                            active_sensors.append(doors[0])
+                    else:
+                        self._wasp_in_box_latched = False
+                        self._wasp_in_box_since = None
+            else:
+                self._wasp_in_box_latched = False
+                self._wasp_in_box_since = None
+        else:
+            self._wasp_in_box_latched = False
+            self._wasp_in_box_since = None
+
         self._attr_extra_state_attributes["active_sensors"] = active_sensors
         self._filtered_fan_sensors = filtered_fan_sensors
         self._radar_fan_override_sensors = radar_fan_override_sensors
+        self._ignored_stuck_sensors = ignored_stuck_sensors
         self._attr_extra_state_attributes[ATTR_FILTERED_FAN_SENSORS] = (
             filtered_fan_sensors
         )
         self._attr_extra_state_attributes[ATTR_RADAR_FAN_OVERRIDE_SENSORS] = (
             radar_fan_override_sensors
         )
+        if ignored_stuck_sensors:
+            self._attr_extra_state_attributes[ATTR_IGNORED_STUCK_SENSORS] = (
+                ignored_stuck_sensors
+            )
+        else:
+            self._attr_extra_state_attributes.pop(ATTR_IGNORED_STUCK_SENSORS, None)
+        if self._wasp_in_box_latched:
+            self._attr_extra_state_attributes[ATTR_WASP_IN_BOX_ACTIVE] = True
+        else:
+            self._attr_extra_state_attributes.pop(ATTR_WASP_IN_BOX_ACTIVE, None)
 
         # Make a copy that doesn't gets cleared out, for debugging
         if active_sensors:

@@ -216,6 +216,10 @@ CONF_EXTENDED_WARNING_DIM, DEFAULT_EXTENDED_WARNING_DIM = (
 CONF_ALL_AWAY_SWEEP, DEFAULT_ALL_AWAY_SWEEP = ("all_away_sweep", True)
 CONF_SLEEP_WAKEUP_DELAY, DEFAULT_SLEEP_WAKEUP_DELAY = ("sleep_wakeup_delay", 300)
 DEFAULT_STUCK_MOTION_SENSOR_TIMEOUT = 3600  # 1 hour max stuck PIR motion sensor timeout when room lights are off
+DEFAULT_PIR_MMWAVE_DISAGREEMENT_TIMEOUT = 600  # 10 min PIR stuck timeout when companion mmWave sensor is OFF for >5 min
+DEFAULT_PIR_SIBLING_DISAGREEMENT_TIMEOUT = 900  # 15 min PIR stuck timeout when companion PIR sensor in room is OFF and lights are OFF
+DEFAULT_STALE_MEDIA_PLAYER_NIGHT_TIMEOUT = 7200  # 2 hour max night media player playing duration when lights and physical sensors are OFF
+DEFAULT_WASP_IN_BOX_MAX_HOLD_TIMEOUT = 2700  # 45 min max closed-door bathroom/toilet occupancy latch
 
 CONF_HVAC_RUN_OVERHEAD_FANS, DEFAULT_HVAC_RUN_OVERHEAD_FANS = (
     "hvac_run_overhead_fans",
@@ -406,6 +410,8 @@ ATTR_EXTERIOR_POST_TIMER_ACTIVE = "exterior_post_timer_active"
 # State attributes for ML and sensor filtering
 ATTR_FILTERED_FAN_SENSORS = "filtered_fan_sensors"
 ATTR_RADAR_FAN_OVERRIDE_SENSORS = "radar_fan_override_sensors"
+ATTR_IGNORED_STUCK_SENSORS = "ignored_stuck_sensors"
+ATTR_WASP_IN_BOX_ACTIVE = "wasp_in_box_active"
 ATTR_ML_ADAPTIVE_LIGHTING = "ml_adaptive_lighting"
 ATTR_ML_PREFERENCE_SAMPLES = "ml_preference_samples"
 ATTR_ML_PREDICTED_BRIGHTNESS = "ml_predicted_brightness"

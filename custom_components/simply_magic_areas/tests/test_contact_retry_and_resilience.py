@@ -4842,6 +4842,267 @@ async def test_bedroom_sleep_does_not_flip_off_after_midnight_and_ignores_stuck_
     )
 
 
+async def test_multi_sensor_disagreement_human_switch_pulse_media_player_and_wasp_in_box(
+    hass: HomeAssistant,
+) -> None:
+    """Verify the 6 occupancy accuracy checks: last_seen wake-up check, PIR vs mmWave/sibling disagreement, human switch pulse, non-playing/stale media player filtering, Wasp-in-a-Box bathroom door latch, and ignored_stuck_sensors attribute."""
+    from datetime import UTC, datetime, timedelta
+    from unittest.mock import MagicMock
+
+    from homeassistant.components.binary_sensor import (
+        DOMAIN as BINARY_SENSOR_DOMAIN,
+    )
+    from homeassistant.components.binary_sensor import (
+        BinarySensorDeviceClass,
+    )
+    from homeassistant.components.media_player import (
+        DOMAIN as MEDIA_PLAYER_DOMAIN,
+    )
+    from homeassistant.const import STATE_IDLE, STATE_PAUSED, STATE_PLAYING
+    from homeassistant.core import State
+
+    from ..base.area_state_sensor import AreaStateSensor
+    from ..base.magic import MagicArea
+    from ..const import (
+        AREA_TYPE_INTERIOR,
+        ATTR_IGNORED_STUCK_SENSORS,
+        ATTR_WASP_IN_BOX_ACTIVE,
+        CONF_ID,
+        CONF_NAME,
+        CONF_TYPE,
+    )
+
+    now = datetime.now(UTC)
+
+    # 1. Check #1 & #2 & #6: PIR vs mmWave disagreement (PIR stuck ON 12 min while mmWave OFF 6 min)
+    #    and ignored_stuck_sensors diagnostic attribute
+    bath_area = MagicArea.__new__(MagicArea)
+    bath_area.hass = hass
+    bath_area.name = "Main Bathroom"
+    bath_area.slug = "main_bathroom"
+    bath_area.id = "main_bathroom"
+    bath_area.state = AreaState.AREA_STATE_OCCUPIED
+    bath_area.lighting_profile = LightingProfile.STANDARD
+    bath_area.sleep_mode_enabled = False
+    bath_area.system_control_enabled = True
+    bath_area.config = {
+        CONF_NAME: "Main Bathroom",
+        CONF_ID: "main_bathroom",
+        CONF_TYPE: AREA_TYPE_INTERIOR,
+    }
+    bath_area.entities = {
+        BINARY_SENSOR_DOMAIN: [
+            {
+                "entity_id": "binary_sensor.bathroom_pir_motion",
+                "device_class": BinarySensorDeviceClass.MOTION,
+            },
+            {
+                "entity_id": "binary_sensor.bathroom_mmwave_occupancy",
+                "device_class": BinarySensorDeviceClass.OCCUPANCY,
+            },
+            {
+                "entity_id": "binary_sensor.bathroom_door",
+                "device_class": BinarySensorDeviceClass.DOOR,
+            },
+        ],
+        LIGHT_DOMAIN: [{"entity_id": "light.bathroom_light"}],
+    }
+    bath_area._state_config = {}
+    bath_area.initialized = True
+
+    hass.states.async_set("light.bathroom_light", STATE_OFF)
+    hass.states.async_set("light.simply_magic_areas_light_main_bathroom", STATE_OFF)
+
+    # Door is open (STATE_ON), mmWave has been OFF for 6 minutes, PIR stuck ON for 12 minutes
+    hass.states._states["binary_sensor.bathroom_door"] = State(
+        "binary_sensor.bathroom_door",
+        STATE_ON,
+        {"device_class": BinarySensorDeviceClass.DOOR},
+        last_changed=now - timedelta(minutes=10),
+    )
+    hass.states._states["binary_sensor.bathroom_mmwave_occupancy"] = State(
+        "binary_sensor.bathroom_mmwave_occupancy",
+        STATE_OFF,
+        {"device_class": BinarySensorDeviceClass.OCCUPANCY},
+        last_changed=now - timedelta(minutes=6),
+    )
+    hass.states._states["binary_sensor.bathroom_pir_motion"] = State(
+        "binary_sensor.bathroom_pir_motion",
+        STATE_ON,
+        {"device_class": BinarySensorDeviceClass.MOTION},
+        last_changed=now - timedelta(minutes=12),
+    )
+
+    bath_sensor = AreaStateSensor(bath_area)
+    bath_sensor.hass = hass
+    bath_sensor._attr_name = "Main Bathroom State"
+    bath_sensor.entity_id = "sensor.simply_magic_areas_state_main_bathroom"
+    bath_sensor.schedule_update_ha_state = MagicMock()
+    bath_sensor._sensors = [
+        "binary_sensor.bathroom_pir_motion",
+        "binary_sensor.bathroom_mmwave_occupancy",
+        "binary_sensor.bathroom_door",
+    ]
+    bath_area._state_sensor = bath_sensor
+
+    assert bath_sensor._get_sensors_state() is False
+    assert bath_sensor._attr_extra_state_attributes[ATTR_IGNORED_STUCK_SENSORS] == [
+        "binary_sensor.bathroom_pir_motion (mmwave_disagreement)"
+    ]
+
+    # 2. Check #5: Wasp-in-a-Box closed-door latch in Bathroom/Toilet
+    #    When mmWave detects occupancy while the bathroom door is closed (STATE_OFF),
+    #    and then mmWave briefly drops to OFF while the door remains closed, occupancy stays latched!
+    hass.states._states["binary_sensor.bathroom_pir_motion"] = State(
+        "binary_sensor.bathroom_pir_motion",
+        STATE_OFF,
+        {"device_class": BinarySensorDeviceClass.MOTION},
+        last_changed=now - timedelta(minutes=2),
+    )
+    hass.states._states["binary_sensor.bathroom_door"] = State(
+        "binary_sensor.bathroom_door",
+        STATE_OFF,  # Door closed
+        {"device_class": BinarySensorDeviceClass.DOOR},
+        last_changed=now - timedelta(minutes=1),
+    )
+    hass.states._states["binary_sensor.bathroom_mmwave_occupancy"] = State(
+        "binary_sensor.bathroom_mmwave_occupancy",
+        STATE_ON,
+        {"device_class": BinarySensorDeviceClass.OCCUPANCY},
+        last_changed=now - timedelta(seconds=30),
+    )
+    assert bath_sensor._get_sensors_state() is True
+    assert bath_sensor._wasp_in_box_latched is True
+    assert bath_sensor._attr_extra_state_attributes[ATTR_WASP_IN_BOX_ACTIVE] is True
+
+    # Now mmWave temporarily drops to OFF while person is still and door remains closed:
+    hass.states._states["binary_sensor.bathroom_mmwave_occupancy"] = State(
+        "binary_sensor.bathroom_mmwave_occupancy",
+        STATE_OFF,
+        {"device_class": BinarySensorDeviceClass.OCCUPANCY},
+        last_changed=now,
+    )
+    assert bath_sensor._get_sensors_state() is True
+    assert "binary_sensor.bathroom_door" in bath_sensor._attr_extra_state_attributes["active_sensors"]
+
+    # When the bathroom door opens (STATE_OFF -> STATE_ON), Wasp-in-a-Box latch releases!
+    open_door_state = State(
+        "binary_sensor.bathroom_door",
+        STATE_ON,
+        {"device_class": BinarySensorDeviceClass.DOOR},
+        last_changed=now,
+    )
+    hass.states._states["binary_sensor.bathroom_door"] = open_door_state
+    bath_sensor._sensor_state_change(
+        MagicMock(
+            data={
+                "entity_id": "binary_sensor.bathroom_door",
+                "old_state": State("binary_sensor.bathroom_door", STATE_OFF),
+                "new_state": open_door_state,
+            }
+        )
+    )
+    assert bath_sensor._wasp_in_box_latched is False
+
+    # 3. Check #3: Human wall switch / dimmer interaction in a room with a dead-battery PIR sensor
+    #    (or closed bathroom door) triggers an occupancy pulse
+    bath_area.state = AreaState.AREA_STATE_CLEAR
+    bath_sensor._contact_triggered = False
+    hass.states._states["binary_sensor.bathroom_door"] = State(
+        "binary_sensor.bathroom_door",
+        STATE_OFF,
+        {"device_class": BinarySensorDeviceClass.DOOR},
+        last_changed=now,
+    )
+    new_light_st = State(
+        "light.bathroom_light",
+        STATE_ON,
+        {"brightness": 200},
+    )
+    hass.states._states["light.bathroom_light"] = new_light_st
+    bath_sensor._light_group_state_change(
+        MagicMock(
+            data={
+                "entity_id": "light.bathroom_light",
+                "old_state": State("light.bathroom_light", STATE_OFF),
+                "new_state": new_light_st,
+            }
+        )
+    )
+    assert bath_area.state == AreaState.AREA_STATE_OCCUPIED
+    bath_sensor._cleanup_timers()
+
+    # 4. Check #4: Media player only counts when 'playing', and stale (>2h) playing media player
+    #    in dark room with no active physical sensors is ignored and reported in ignored_stuck_sensors
+    living_area = MagicArea.__new__(MagicArea)
+    living_area.hass = hass
+    living_area.name = "Living Room"
+    living_area.slug = "living_room"
+    living_area.id = "living_room"
+    living_area.state = AreaState.AREA_STATE_CLEAR
+    living_area.lighting_profile = LightingProfile.STANDARD
+    living_area.sleep_mode_enabled = False
+    living_area.system_control_enabled = True
+    living_area.config = {
+        CONF_NAME: "Living Room",
+        CONF_ID: "living_room",
+        CONF_TYPE: AREA_TYPE_INTERIOR,
+    }
+    living_area.entities = {
+        BINARY_SENSOR_DOMAIN: [
+            {
+                "entity_id": "binary_sensor.living_room_motion",
+                "device_class": BinarySensorDeviceClass.MOTION,
+            }
+        ],
+        MEDIA_PLAYER_DOMAIN: [{"entity_id": "media_player.living_room_speaker"}],
+        LIGHT_DOMAIN: [{"entity_id": "light.living_room_lamp"}],
+    }
+    living_area._state_config = {}
+    living_area.initialized = True
+
+    hass.states.async_set("light.living_room_lamp", STATE_OFF)
+    hass.states.async_set("light.simply_magic_areas_light_living_room", STATE_OFF)
+    hass.states.async_set("binary_sensor.living_room_motion", STATE_OFF)
+
+    living_sensor = AreaStateSensor(living_area)
+    living_sensor.hass = hass
+    living_sensor._attr_name = "Living Room State"
+    living_sensor.entity_id = "sensor.simply_magic_areas_state_living_room"
+    living_sensor.schedule_update_ha_state = MagicMock()
+    living_sensor._sensors = [
+        "binary_sensor.living_room_motion",
+        "media_player.living_room_speaker",
+    ]
+
+    # Paused / idle / on media player never holds occupancy
+    for non_playing_state in (STATE_ON, STATE_IDLE, STATE_PAUSED):
+        hass.states.async_set("media_player.living_room_speaker", non_playing_state)
+        assert living_sensor._get_sensors_state() is False
+
+    # Freshly playing media player holds occupancy
+    hass.states._states["media_player.living_room_speaker"] = State(
+        "media_player.living_room_speaker",
+        STATE_PLAYING,
+        {},
+        last_changed=now - timedelta(minutes=20),
+    )
+    assert living_sensor._get_sensors_state() is True
+
+    # Media player left playing for 3 hours in a dark room with motion OFF is ignored as stale
+    hass.states._states["media_player.living_room_speaker"] = State(
+        "media_player.living_room_speaker",
+        STATE_PLAYING,
+        {},
+        last_changed=now - timedelta(hours=3),
+    )
+    assert living_sensor._get_sensors_state() is False
+    assert living_sensor._attr_extra_state_attributes[ATTR_IGNORED_STUCK_SENSORS] == [
+        "media_player.living_room_speaker (stale_background_media_player)"
+    ]
+
+
+
 
 
 

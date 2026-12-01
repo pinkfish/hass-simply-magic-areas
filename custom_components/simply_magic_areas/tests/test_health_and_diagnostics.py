@@ -393,3 +393,160 @@ async def test_meta_area_health_rollup_and_auto_ping_dead_mains_node(
     assert rolled
     assert any("[Dining Room]" in item and "Node 42" in item for item in rolled)
 
+
+async def test_esphome_mmwave_reload_and_safe_restart_recovery(
+    hass: HomeAssistant,
+) -> None:
+    """Verify unavailable ESPHome mmWave devices trigger ConfigEntry reload and stuck-ON mmWave devices press safe restart (never factory_reset)."""
+    from unittest.mock import AsyncMock, patch
+
+    now = datetime.now(UTC)
+
+    esphome_entry_unavail = MockConfigEntry(domain="esphome", title="Mmwave Toilet")
+    esphome_entry_unavail.add_to_hass(hass)
+    esphome_entry_stuck = MockConfigEntry(domain="esphome", title="Mmwave Kitchen")
+    esphome_entry_stuck.add_to_hass(hass)
+
+    dev_reg = dr.async_get(hass)
+    ent_reg = er.async_get(hass)
+
+    # Device 1: Unavailable ESPHome mmWave sensor after HA recovery
+    dev_unavail = dev_reg.async_get_or_create(
+        config_entry_id=esphome_entry_unavail.entry_id,
+        identifiers={("esphome", "mmwave_toilet_mac")},
+        name="Mmwave toilet",
+        manufacturer="ESPHome",
+        model="LD2410",
+    )
+    ent_reg.async_get_or_create(
+        BINARY_SENSOR_DOMAIN,
+        "esphome",
+        "mmwave_toilet_presence",
+        suggested_object_id="mmwave_toilet_presence",
+        device_id=dev_unavail.id,
+    )
+    hass.states.async_set(
+        "binary_sensor.mmwave_toilet_presence",
+        STATE_UNAVAILABLE,
+        {"device_class": BinarySensorDeviceClass.OCCUPANCY},
+    )
+
+    # Device 2: Online ESPHome mmWave sensor stuck ON for 3 hours with lights OFF,
+    # exposing BOTH a dangerous factory_reset button and a safe restart_ld2410 button
+    dev_stuck = dev_reg.async_get_or_create(
+        config_entry_id=esphome_entry_stuck.entry_id,
+        identifiers={("esphome", "mmwave_kitchen_mac")},
+        name="Mmwave kitchen",
+        manufacturer="ESPHome",
+        model="LD2410",
+    )
+    ent_reg.async_get_or_create(
+        BINARY_SENSOR_DOMAIN,
+        "esphome",
+        "mmwave_kitchen_presence",
+        suggested_object_id="mmwave_kitchen_presence",
+        device_id=dev_stuck.id,
+    )
+    ent_reg.async_get_or_create(
+        BUTTON_DOMAIN,
+        "esphome",
+        "mmwave_kitchen_factory_reset",
+        suggested_object_id="mmwave_kitchen_factory_reset",
+        device_id=dev_stuck.id,
+    )
+    ent_reg.async_get_or_create(
+        BUTTON_DOMAIN,
+        "esphome",
+        "mmwave_kitchen_restart_ld2410",
+        suggested_object_id="mmwave_kitchen_restart_ld2410",
+        device_id=dev_stuck.id,
+    )
+
+    hass.states._states["binary_sensor.mmwave_kitchen_presence"] = State(
+        "binary_sensor.mmwave_kitchen_presence",
+        STATE_ON,
+        {"device_class": BinarySensorDeviceClass.OCCUPANCY},
+        last_changed=now - timedelta(hours=3),
+    )
+    hass.states.async_set("button.mmwave_kitchen_factory_reset", "unknown")
+    hass.states.async_set("button.mmwave_kitchen_restart_ld2410", "unknown")
+    hass.states.async_set("light.kitchen_light", STATE_OFF)
+    hass.states.async_set("light.simply_magic_areas_light_kitchen", STATE_OFF)
+
+    toilet = MagicArea.__new__(MagicArea)
+    toilet.hass = hass
+    toilet.name = "Toilet"
+    toilet.slug = "toilet"
+    toilet.id = "toilet"
+    toilet.state = AreaState.AREA_STATE_CLEAR
+    toilet.lighting_profile = LightingProfile.STANDARD
+    toilet.sleep_mode_enabled = False
+    toilet.system_control_enabled = True
+    toilet.config = {CONF_NAME: "Toilet", CONF_ID: "toilet", CONF_TYPE: AREA_TYPE_INTERIOR}
+    toilet.entities = {
+        BINARY_SENSOR_DOMAIN: [{"entity_id": "binary_sensor.mmwave_toilet_presence"}]
+    }
+    toilet._state_config = {}
+    toilet.initialized = True
+    toilet_sensor = AreaStateSensor(toilet)
+    toilet_sensor.hass = hass
+    toilet_sensor._attr_name = "Toilet State"
+    toilet_sensor.entity_id = "sensor.simply_magic_areas_state_toilet"
+    toilet_sensor.schedule_update_ha_state = MagicMock()
+    toilet_sensor._sensors = ["binary_sensor.mmwave_toilet_presence"]
+    toilet._state_sensor = toilet_sensor
+
+    kitchen = MagicArea.__new__(MagicArea)
+    kitchen.hass = hass
+    kitchen.name = "Kitchen"
+    kitchen.slug = "kitchen"
+    kitchen.id = "kitchen"
+    kitchen.state = AreaState.AREA_STATE_OCCUPIED
+    kitchen.lighting_profile = LightingProfile.STANDARD
+    kitchen.sleep_mode_enabled = False
+    kitchen.system_control_enabled = True
+    kitchen.config = {CONF_NAME: "Kitchen", CONF_ID: "kitchen", CONF_TYPE: AREA_TYPE_INTERIOR}
+    kitchen.entities = {
+        BINARY_SENSOR_DOMAIN: [{"entity_id": "binary_sensor.mmwave_kitchen_presence"}],
+        LIGHT_DOMAIN: [{"entity_id": "light.kitchen_light"}],
+    }
+    kitchen._state_config = {}
+    kitchen.initialized = True
+    kitchen_sensor = AreaStateSensor(kitchen)
+    kitchen_sensor.hass = hass
+    kitchen_sensor._attr_name = "Kitchen State"
+    kitchen_sensor.entity_id = "sensor.simply_magic_areas_state_kitchen"
+    kitchen_sensor.schedule_update_ha_state = MagicMock()
+    kitchen_sensor._sensors = ["binary_sensor.mmwave_kitchen_presence"]
+    kitchen._state_sensor = kitchen_sensor
+
+    hass.data[MODULE_DATA] = {
+        "entry_toilet": {DATA_AREA_OBJECT: toilet},
+        "entry_kitchen": {DATA_AREA_OBJECT: kitchen},
+    }
+
+    press_calls = async_mock_service(hass, BUTTON_DOMAIN, SERVICE_PRESS)
+    with patch.object(
+        hass.config_entries, "async_reload", new_callable=AsyncMock
+    ) as mock_reload:
+        res = audit_all_areas_health(
+            hass,
+            sync_repairs=True,
+            auto_ping_dead_mains=True,
+            refresh_stuck_rooms=False,
+        )
+        await hass.async_block_till_done()
+
+        # 1. Unavailable ESPHome mmWave device triggered ConfigEntry reload
+        assert esphome_entry_unavail.entry_id in res.get("reloaded_esphome_entries", [])
+        mock_reload.assert_awaited_once_with(esphome_entry_unavail.entry_id)
+
+        # 2. Frozen ESPHome mmWave device pressed ONLY the safe restart_ld2410 button (never factory_reset)
+        assert "button.mmwave_kitchen_restart_ld2410" in res.get(
+            "restarted_esphome_buttons", []
+        )
+        pressed_ids = [c.data[ATTR_ENTITY_ID] for c in press_calls]
+        assert "button.mmwave_kitchen_restart_ld2410" in pressed_ids
+        assert "button.mmwave_kitchen_factory_reset" not in pressed_ids
+
+

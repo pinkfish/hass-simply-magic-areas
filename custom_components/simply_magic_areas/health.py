@@ -53,10 +53,59 @@ _LOGGER = logging.getLogger(__name__)
 LOW_BATTERY_THRESHOLD_PCT = 10.0
 OFFLINE_LAST_SEEN_HOURS = 48.0
 UNAVAILABLE_ISSUE_HOURS = 1.0
+MMWAVE_STUCK_HOURS = 2.0
+ESPHOME_RELOAD_COOLDOWN_SECONDS = 900.0  # 15 minutes
+ESPHOME_RESTART_COOLDOWN_SECONDS = 1800.0  # 30 minutes
 
 ISSUE_DEAD_OR_OFFLINE_DEVICE = "device_offline_or_dead"
 ISSUE_LOW_OR_DEAD_BATTERY = "device_low_or_dead_battery"
 ISSUE_STUCK_MOTION_SENSOR = "device_stuck_motion_sensor"
+
+
+def extract_esphome_config_entry_id(
+    hass: HomeAssistant, device_entry: dr.DeviceEntry | None
+) -> str | None:
+    """Return the ESPHome ConfigEntry ID for a device if it belongs to the esphome integration."""
+    if device_entry is None:
+        return None
+    for entry_id in getattr(device_entry, "config_entries", set()) or set():
+        entry = hass.config_entries.async_get_entry(entry_id)
+        if entry is not None and entry.domain == "esphome":
+            return entry.entry_id
+    return None
+
+
+def _is_mmwave_entity_or_device(
+    entity_id: str, device_entry: dr.DeviceEntry | None
+) -> bool:
+    """Return True if an entity or its parent device is an ESPHome / mmWave / LD2410 / radar sensor."""
+    tokens = [entity_id.lower()]
+    if device_entry is not None:
+        for attr in ("name", "name_by_user", "model", "manufacturer"):
+            val = getattr(device_entry, attr, None)
+            if val:
+                tokens.append(str(val).lower())
+    joined = " ".join(tokens)
+    return any(
+        kw in joined
+        for kw in ("mmwave", "radar", "ld2410", "ld2450", "ld2420", "presence", "esphome")
+    )
+
+
+def _is_safe_restart_button(entity_id: str) -> bool:
+    """Return True if entity_id is a safe restart/reboot button (never factory_reset or safe_mode)."""
+    lower = entity_id.lower()
+    if not lower.startswith(f"{BUTTON_DOMAIN}."):
+        return False
+    if any(
+        danger in lower
+        for danger in ("factory", "reset_all", "safe_mode", "clear_config", "erase")
+    ):
+        return False
+    return any(
+        kw in lower
+        for kw in ("restart", "reboot", "restart_ld2410", "restart_radar")
+    )
 
 
 def extract_zwave_node_id(device_entry: dr.DeviceEntry | None) -> int | None:
@@ -206,31 +255,23 @@ def audit_area_health(hass: HomeAssistant, area: MagicArea) -> list[dict[str, An
     for entity_id in monitored_entity_ids:
         st = hass.states.get(entity_id)
         device_id, siblings = _get_device_siblings(hass, entity_id, ent_reg)
+        dev_entry = (
+            dev_reg.async_get(device_id)
+            if dev_reg is not None and device_id is not None
+            else None
+        )
+        esphome_entry_id = extract_esphome_config_entry_id(hass, dev_entry)
+        is_esphome_mmwave = esphome_entry_id is not None or _is_mmwave_entity_or_device(
+            entity_id, dev_entry
+        )
 
-        # 1. Check unavailable entity
-        if st is not None and st.state == STATE_UNAVAILABLE:
-            last_changed = getattr(st, "last_changed", None)
-            unavail_hours = (
-                round((now - last_changed).total_seconds() / 3600.0, 1)
-                if isinstance(last_changed, datetime)
-                else None
-            )
-            if unavail_hours is None or unavail_hours >= UNAVAILABLE_ISSUE_HOURS:
-                _add_issue(
-                    ISSUE_DEAD_OR_OFFLINE_DEVICE,
-                    entity_id,
-                    device_id,
-                    f"Entity {entity_id} is unavailable",
-                    "Check power/batteries or ping/re-interview the device in Home Assistant.",
-                    {"unavailable_hours": unavail_hours},
-                )
-
-        # 2. Check sibling device health entities (battery, node_status, last_seen)
+        # Collect sibling device health entities (battery, node_status, last_seen, recovery buttons)
         battery_pct: float | None = None
         last_seen_iso: str | None = None
         node_status: str | None = None
         ping_button_id: str | None = None
         idle_button_id: str | None = None
+        restart_button_id: str | None = None
 
         for sib_id in siblings:
             sib_st = hass.states.get(sib_id)
@@ -240,6 +281,14 @@ def audit_area_health(hass: HomeAssistant, area: MagicArea) -> list[dict[str, An
                     idle_button_id = sib_id
                 elif sib_lower.endswith("_ping") or "_ping_" in sib_lower:
                     ping_button_id = sib_id
+                elif _is_safe_restart_button(sib_id) and (
+                    restart_button_id is None
+                    or any(
+                        kw in sib_lower
+                        for kw in ("ld2410", "ld2450", "radar", "mmwave")
+                    )
+                ):
+                    restart_button_id = sib_id
                 continue
             if sib_st is None or sib_st.state in INVALID_STATES:
                 continue
@@ -269,6 +318,64 @@ def audit_area_health(hass: HomeAssistant, area: MagicArea) -> list[dict[str, An
                 node_status = str(sib_st.state).lower()
             elif sib_id.startswith(f"{SENSOR_DOMAIN}.") and "last_seen" in sib_lower:
                 last_seen_iso = str(sib_st.state)
+
+        # 1. Check unavailable/lost entity (including ESPHome mmWave devices lost after HA recovery)
+        if st is not None and st.state == STATE_UNAVAILABLE:
+            last_changed = getattr(st, "last_changed", None)
+            unavail_hours = (
+                round((now - last_changed).total_seconds() / 3600.0, 1)
+                if isinstance(last_changed, datetime)
+                else None
+            )
+            if (
+                esphome_entry_id is not None
+                or unavail_hours is None
+                or unavail_hours >= UNAVAILABLE_ISSUE_HOURS
+            ):
+                _add_issue(
+                    ISSUE_DEAD_OR_OFFLINE_DEVICE,
+                    entity_id,
+                    device_id,
+                    f"Entity {entity_id} is unavailable",
+                    (
+                        "Reload the ESPHome device integration or power-cycle the ESPHome mmWave sensor."
+                        if esphome_entry_id is not None
+                        else "Check power/batteries or ping/re-interview the device in Home Assistant."
+                    ),
+                    {
+                        "unavailable_hours": unavail_hours,
+                        "esphome_entry_id": esphome_entry_id,
+                        "restart_button": restart_button_id,
+                    },
+                )
+
+        # 1b. Check frozen/stuck ESPHome mmWave sensor (continuously ON > 2 hours with all lights OFF)
+        if (
+            is_esphome_mmwave
+            and entity_id.startswith(f"{BINARY_SENSOR_DOMAIN}.")
+            and st is not None
+            and st.state == STATE_ON
+            and state_sensor is not None
+            and callable(getattr(state_sensor, "_is_any_area_light_on", None))
+            and not state_sensor._is_any_area_light_on()
+        ):
+            last_changed = getattr(st, "last_changed", None)
+            if isinstance(last_changed, datetime):
+                stuck_hours = (now - last_changed).total_seconds() / 3600.0
+                if stuck_hours >= MMWAVE_STUCK_HOURS:
+                    _add_issue(
+                        ISSUE_STUCK_MOTION_SENSOR,
+                        entity_id,
+                        device_id,
+                        f"ESPHome mmWave sensor stuck ON for {stuck_hours:.1f} hours with all room lights OFF",
+                        "Restart the ESPHome mmWave radar module or run simply_magic_areas.heal_stuck_sensors.",
+                        {
+                            "stuck_reason": "esphome_mmwave_stuck_on",
+                            "stuck_hours": round(stuck_hours, 1),
+                            "esphome_entry_id": esphome_entry_id,
+                            "restart_button": restart_button_id,
+                        },
+                    )
 
         if battery_pct is not None and battery_pct <= LOW_BATTERY_THRESHOLD_PCT:
             _add_issue(
@@ -432,6 +539,73 @@ def _auto_ping_dead_zwave_nodes(
     return pinged
 
 
+def _auto_recover_esphome_mmwave_devices(
+    hass: HomeAssistant,
+    issues: list[dict[str, Any]],
+    force: bool = False,
+) -> tuple[list[str], list[str]]:
+    """Auto-recover lost or frozen ESPHome mmWave devices by reloading stalled ESPHome config entries and pressing safe restart buttons."""
+    now_ts = datetime.now(UTC).timestamp()
+    reload_ts_map: dict[str, float] = hass.data.setdefault(
+        "simply_magic_areas_esphome_reload_ts", {}
+    )
+    restart_ts_map: dict[str, float] = hass.data.setdefault(
+        "simply_magic_areas_esphome_restart_ts", {}
+    )
+    reloaded_entries: list[str] = []
+    restarted_buttons: list[str] = []
+
+    for issue in issues:
+        # Stage 1: Reload stalled ESPHome ConfigEntry when the device is unavailable
+        esphome_entry_id = issue.get("esphome_entry_id")
+        if (
+            esphome_entry_id
+            and issue.get("issue_type") == ISSUE_DEAD_OR_OFFLINE_DEVICE
+            and esphome_entry_id not in reloaded_entries
+            and (
+                force
+                or (now_ts - reload_ts_map.get(esphome_entry_id, 0.0))
+                >= ESPHOME_RELOAD_COOLDOWN_SECONDS
+            )
+        ):
+            reload_ts_map[esphome_entry_id] = now_ts
+            reloaded_entries.append(esphome_entry_id)
+            _LOGGER.info(
+                "Reloading stalled ESPHome config entry %s for unavailable device %s",
+                esphome_entry_id,
+                issue.get("device_name"),
+            )
+            hass.async_create_task(
+                hass.config_entries.async_reload(esphome_entry_id)
+            )
+            continue
+
+        # Stage 2: Press safe restart button when an ESPHome mmWave sensor is online but stuck ON
+        restart_btn = issue.get("restart_button")
+        if (
+            restart_btn
+            and issue.get("stuck_reason") == "esphome_mmwave_stuck_on"
+            and restart_btn not in restarted_buttons
+            and (
+                force
+                or (now_ts - restart_ts_map.get(restart_btn, 0.0))
+                >= ESPHOME_RESTART_COOLDOWN_SECONDS
+            )
+        ):
+            restart_ts_map[restart_btn] = now_ts
+            restarted_buttons.append(restart_btn)
+            _LOGGER.info(
+                "Pressing safe restart button %s for frozen ESPHome mmWave device %s",
+                restart_btn,
+                issue.get("device_name"),
+            )
+            call_service_non_blocking(
+                hass, BUTTON_DOMAIN, SERVICE_PRESS, {ATTR_ENTITY_ID: restart_btn}
+            )
+
+    return reloaded_entries, restarted_buttons
+
+
 def audit_all_areas_health(
     hass: HomeAssistant,
     area_slug: str | None = None,
@@ -444,6 +618,8 @@ def audit_all_areas_health(
     meta_areas: list[MagicArea] = []
     total_issues = 0
     auto_pinged_buttons: list[str] = []
+    reloaded_esphome_entries: list[str] = []
+    restarted_esphome_buttons: list[str] = []
 
     for entry_data in hass.data.get(MODULE_DATA, {}).values():
         if not isinstance(entry_data, dict):
@@ -475,6 +651,11 @@ def audit_all_areas_health(
             sync_area_repair_issues(hass, area, area_issues)
         if auto_ping_dead_mains and area_issues:
             auto_pinged_buttons.extend(_auto_ping_dead_zwave_nodes(hass, area_issues))
+            reloaded, restarted = _auto_recover_esphome_mmwave_devices(
+                hass, area_issues, force=False
+            )
+            reloaded_esphome_entries.extend(reloaded)
+            restarted_esphome_buttons.extend(restarted)
         if area_issues:
             report_areas[area.slug] = area_issues
             total_issues += len(area_issues)
@@ -529,18 +710,29 @@ def audit_all_areas_health(
     }
     if auto_pinged_buttons:
         result["auto_pinged_buttons"] = auto_pinged_buttons
+    if reloaded_esphome_entries:
+        result["reloaded_esphome_entries"] = reloaded_esphome_entries
+    if restarted_esphome_buttons:
+        result["restarted_esphome_buttons"] = restarted_esphome_buttons
     return result
 
 
 def heal_stuck_sensors_and_dead_nodes(
     hass: HomeAssistant, area_slug: str | None = None
 ) -> dict[str, Any]:
-    """Press Z-Wave idle motion reset buttons for stuck sensors and ping buttons for dead Z-Wave nodes, then re-evaluate areas."""
+    """Press Z-Wave idle motion reset buttons, ping dead Z-Wave nodes, reload unavailable ESPHome mmWave entries, and restart frozen mmWave devices."""
     report = audit_all_areas_health(hass, area_slug=area_slug, sync_repairs=True)
     pressed_idle_buttons: list[str] = []
     pressed_ping_buttons: list[str] = []
+    reloaded_esphome_entries: list[str] = []
+    restarted_esphome_buttons: list[str] = []
 
     for area_issues in report["issues_by_area"].values():
+        reloaded, restarted = _auto_recover_esphome_mmwave_devices(
+            hass, area_issues, force=True
+        )
+        reloaded_esphome_entries.extend(reloaded)
+        restarted_esphome_buttons.extend(restarted)
         for issue in area_issues:
             idle_btn = issue.get("idle_button")
             if idle_btn and idle_btn not in pressed_idle_buttons:
@@ -581,6 +773,8 @@ def heal_stuck_sensors_and_dead_nodes(
     return {
         "pressed_idle_buttons": pressed_idle_buttons,
         "pressed_ping_buttons": pressed_ping_buttons,
+        "reloaded_esphome_entries": reloaded_esphome_entries,
+        "restarted_esphome_buttons": restarted_esphome_buttons,
         "health_report": report,
     }
 

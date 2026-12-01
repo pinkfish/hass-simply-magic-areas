@@ -14,11 +14,12 @@ audit_health:
         text:
 
 heal_stuck_sensors:
-  name: Heal Stuck Sensors & Ping Dead Z-Wave Nodes
+  name: Heal Stuck Sensors, Dead Z-Wave Nodes & ESPHome mmWave Devices
   description: >
     Automatically press Z-Wave JS Idle Home Security Motion reset buttons on any stuck
-    motion sensors, ping any dead Z-Wave nodes, and immediately re-evaluate area states
-    and lighting profiles.
+    motion sensors, ping dead Z-Wave nodes, reload unavailable ESPHome mmWave config
+    entries, press safe restart buttons on frozen mmWave radar sensors, and immediately
+    re-evaluate area states and lighting profiles.
   fields:
     area_slug:
       name: Area Slug
